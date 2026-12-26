@@ -441,7 +441,11 @@ happens at a time; if a run dies unexpectedly its lock is reclaimed
 automatically.
 
 The **Runs** page keeps the full step-by-step log and the counts for every run
-you've ever done, dry-run or live.
+you've ever done, dry-run or live. When a sweep acts on something because it's
+on streaming, the log names the services it matched — `Unmonitor 65 episode(s)
+of "Veep" (on streaming; HBO Max).` — so a surprising decision can be traced to
+the service behind it. For a batch of episodes, that is every service any of
+them matched.
 
 ### Stopping a run
 

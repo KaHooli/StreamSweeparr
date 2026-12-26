@@ -396,7 +396,7 @@ describe("cancelling downloads in progress", () => {
     // Caught by this run…
     await makeEpisode(show.id, {
       arrEpisodeId: 11, episodeNumber: 1, monitored: true, onStreaming: true, hasFile: false,
-      episodeFileId: null,
+      episodeFileId: null, streamingInfo: [{ name: "HBO Max" }],
     });
     // …and one already unmonitored, only in scope because purge is on.
     await makeEpisode(show.id, {
@@ -412,9 +412,10 @@ describe("cancelling downloads in progress", () => {
     expect(run.status).toBe("SUCCESS");
     expect(callsTo("removeFromQueue")[0].args).toEqual([[60, 61], true]);
     expect(run.cancelledDownloads).toBe(1);
-    // Both reasons apply to the one download, and the log says so.
+    // Both reasons apply to the one download, and the log says so — with the
+    // service attached to the one it explains.
     const log = (run.log as { msg: string }[]).map((l) => l.msg).join("\n");
-    expect(log).toContain("(on streaming, unmonitored)");
+    expect(log).toContain("(unmonitored, on streaming; HBO Max)");
   });
 
   it("splits a large cancellation into batches the download client can answer", async () => {
@@ -794,6 +795,63 @@ describe("sweepSonarr — episodes assumed on streaming ahead of Watchmode", () 
     const run = await sweepAndWait();
     expect(run.unmonitoredEps).toBe(1);
     expect(callsTo("deleteEpisodeFiles")).toHaveLength(0);
+  });
+});
+
+describe("naming the matched services in the run log", () => {
+  const logOf = (run: { log: unknown }) => (run.log as { msg: string }[]).map((l) => l.msg);
+
+  it.each([true, false])("names them for movies and episodes (applyChanges: %s)", async (applyChanges) => {
+    await makeSettings({
+      applyChanges,
+      deleteFiles: true,
+      cancelQueuedDownloads: true,
+      searchAtEnd: false,
+    });
+    const radarr = await makeConnection({ type: "RADARR", name: "Films" });
+    await makeMediaItem(radarr.id, {
+      arrId: 1,
+      title: "Heat",
+      onStreaming: true,
+      streamingInfo: [{ name: "Netflix" }, { name: "Disney+" }],
+    });
+    arrQueue.set("radarr", [
+      { id: 50, movieId: 1, downloadId: "dl", trackedDownloadState: "downloading" },
+    ]);
+    const sonarr = await makeConnection({ type: "SONARR", name: "Shows" });
+    const show = await makeMediaItem(sonarr.id, { type: "TV", arrId: 1, title: "Veep" });
+    await makeEpisode(show.id, {
+      arrEpisodeId: 11,
+      episodeNumber: 1,
+      episodeFileId: 901,
+      onStreaming: true,
+      streamingInfo: [{ name: "HBO Max" }],
+    });
+    await makeEpisode(show.id, {
+      arrEpisodeId: 12,
+      episodeNumber: 2,
+      episodeFileId: 902,
+      onStreaming: true,
+      streamingInferred: true,
+      streamingInfo: [{ name: "HBO Max" }, { name: "Binge" }],
+    });
+
+    const log = logOf(await sweepAndWait());
+    const del = applyChanges ? "Delete" : "Would delete";
+    const cancel = applyChanges ? "Cancel" : "Would cancel";
+    expect(log).toEqual(
+      expect.arrayContaining([
+        '[Films] Unmonitor movie "Heat" (on streaming; Disney+, Netflix).',
+        `[Films] ${del} file for "Heat" (on streaming; Disney+, Netflix).`,
+        `[Films] ${cancel} the download of "Heat" and remove it from the download client ` +
+          "(on streaming; Disney+, Netflix).",
+        '[Shows] Unmonitor 2 episode(s) of "Veep" (on streaming; Binge, HBO Max; ' +
+          "1 newly aired, assumed until Watchmode lists them).",
+        // Each file names its own episode's services, not the show's.
+        `[Shows] ${del} file for Veep S1E1 (on streaming; HBO Max).`,
+        `[Shows] ${del} file for Veep S1E2 (on streaming; Binge, HBO Max).`,
+      ])
+    );
   });
 });
 

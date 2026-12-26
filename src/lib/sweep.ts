@@ -320,6 +320,41 @@ export type DeleteReason = "on streaming" | "unmonitored";
  */
 export type CancelReason = "on streaming" | "unmonitored";
 
+/**
+ * The distinct service names across some stored `streamingInfo` blobs, sorted
+ * so the same match always reads the same way in the log.
+ *
+ * One service routinely appears several times — once per episode, and again per
+ * region and per type (subscription, ads) — and the reader only wants to know
+ * which one to open. The column is untyped JSON that older syncs wrote too, so
+ * anything without a usable name is ignored rather than trusted.
+ */
+export function serviceNames(infos: Iterable<unknown>): string[] {
+  const names = new Set<string>();
+  for (const info of infos) {
+    if (!Array.isArray(info)) continue;
+    for (const entry of info as ({ name?: unknown } | null)[]) {
+      if (typeof entry?.name === "string" && entry.name) names.add(entry.name);
+    }
+  }
+  return [...names].sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * A run-log reason, naming the matched services when it is "on streaming":
+ * `on streaming; HBO Max, Netflix`. "Unmonitored" is left bare — the services
+ * are not why that action is being taken. So is a match with no names stored,
+ * since the decision rests on `onStreaming` and not on this blob.
+ */
+export function describeReason(
+  reason: DeleteReason | CancelReason,
+  infos: Iterable<unknown>
+): string {
+  if (reason !== "on streaming") return reason;
+  const names = serviceNames(infos);
+  return names.length ? `${reason}; ${names.join(", ")}` : reason;
+}
+
 export interface ItemPlan {
   monitor: MonitorAction;
   deleteFile: DeleteReason | null;
@@ -836,6 +871,8 @@ async function cancelDownloads(
   candidates: QueueCandidate[],
   cancelIds: Map<number, CancelReason>,
   labelOf: (itemId: number) => string,
+  /** The stored `streamingInfo` of an item cancelled for being on streaming. */
+  streamingInfoOf: (itemId: number) => unknown,
   dryRun: boolean,
   counts: RunCounts,
   push: Push,
@@ -849,8 +886,16 @@ async function cancelDownloads(
     const what = removal.itemIds.map(labelOf).join(", ");
     // One download can cover episodes cancelled for different reasons — some
     // on streaming, some merely left unmonitored — so the log says which apply
-    // rather than picking one and being wrong about the rest.
-    const why = [...new Set(removal.itemIds.map((id) => cancelIds.get(id)))].join(", ");
+    // rather than picking one and being wrong about the rest. "On streaming"
+    // goes last so the services after it cannot be read as another reason, and
+    // they come only from the episodes that are cancelled on that ground.
+    const streaming = removal.itemIds.filter((id) => cancelIds.get(id) === "on streaming");
+    const why = [
+      ...(streaming.length < removal.itemIds.length ? ["unmonitored"] : []),
+      ...(streaming.length
+        ? [describeReason("on streaming", streaming.map(streamingInfoOf))]
+        : []),
+    ].join(", ");
     push(
       "action",
       `[${conn.name}] ${dryRun ? "Would cancel" : "Cancel"} the download of ${what} ` +
@@ -909,6 +954,7 @@ async function sweepRadarr(
   );
   const queued = new Set(queue.map((q) => q.movieId).filter((id): id is number => !!id));
   const titleByArrId = new Map(movies.map((m) => [m.arrId, m.title]));
+  const infoByArrId = new Map(movies.map((m) => [m.arrId, m.streamingInfo]));
 
   // Decide everything first, then act in batches. Planning is pure and cannot
   // fail, so a Radarr outage can only cost us the apply step — never leave the
@@ -955,7 +1001,11 @@ async function sweepRadarr(
     if (plan.cancelDownload) cancelIds.set(m.arrId, plan.cancelDownload);
 
     if (plan.monitor === "unmonitor") {
-      push("action", `[${conn.name}] Unmonitor movie "${m.title}" (on streaming).`);
+      push(
+        "action",
+        `[${conn.name}] Unmonitor movie "${m.title}" ` +
+          `(${describeReason("on streaming", [m.streamingInfo])}).`
+      );
       counts.unmonitoredMovies++;
       toUnmonitor.push(entry);
     } else if (plan.monitor === "remonitor") {
@@ -970,7 +1020,7 @@ async function sweepRadarr(
       push(
         "action",
         `[${conn.name}] ${dryRun ? "Would delete" : "Delete"} file for "${m.title}" ` +
-          `(${plan.deleteFile}).`
+          `(${describeReason(plan.deleteFile, [m.streamingInfo])}).`
       );
       if (dryRun) {
         counts.deletedFiles++;
@@ -1014,6 +1064,7 @@ async function sweepRadarr(
     toQueueCandidates(queue, (q) => q.movieId),
     cancelIds,
     (id) => `"${titleByArrId.get(id) ?? `movie ${id}`}"`,
+    (id) => infoByArrId.get(id),
     dryRun,
     counts,
     push,
@@ -1160,7 +1211,7 @@ async function sweepSonarr(
     /** Of `toUnmonitor`, how many are on an assumption, for the run log. */
     let assumedUnmonitors = 0;
     const toRemonitor: number[] = [];
-    const filesToDelete: PendingFileDelete[] = [];
+    const filesToDelete: (PendingFileDelete & { arrEpisodeId: number })[] = [];
     const seasonEpisodes: SeasonEpisode[] = [];
     /** Sonarr episode ids whose download this sweep is cancelling, and why. */
     const cancelIds = new Map<number, CancelReason>();
@@ -1200,6 +1251,7 @@ async function sweepSonarr(
       if (plan.deleteFile && ep.episodeFileId) {
         filesToDelete.push({
           rowId: ep.id,
+          arrEpisodeId: ep.arrEpisodeId,
           fileId: ep.episodeFileId,
           label: `${s.title} S${ep.seasonNumber}E${ep.episodeNumber}`,
           reason: plan.deleteFile,
@@ -1207,10 +1259,25 @@ async function sweepSonarr(
       }
     }
 
+    // The matched services, for the log lines below. Read here rather than in
+    // the select above, which leaves `streamingInfo` out on purpose: only the
+    // episodes being unmonitored are ever reported as on streaming, so a series
+    // with nothing to do costs no query and the rest of the library's blobs
+    // never reach memory.
+    const infoByEpisode = new Map<number, unknown>();
+    if (toUnmonitor.length) {
+      const rows = await prisma.episode.findMany({
+        where: { mediaId: s.id, arrEpisodeId: { in: toUnmonitor } },
+        select: { arrEpisodeId: true, streamingInfo: true },
+      });
+      for (const row of rows) infoByEpisode.set(row.arrEpisodeId, row.streamingInfo);
+    }
+
     if (toUnmonitor.length) {
       push(
         "action",
-        `[${conn.name}] Unmonitor ${toUnmonitor.length} episode(s) of "${s.title}" (on streaming` +
+        `[${conn.name}] Unmonitor ${toUnmonitor.length} episode(s) of "${s.title}" ` +
+          `(${describeReason("on streaming", infoByEpisode.values())}` +
           (assumedUnmonitors
             ? `; ${assumedUnmonitors} newly aired, assumed until Watchmode lists them`
             : "") +
@@ -1238,6 +1305,7 @@ async function sweepSonarr(
       queueCandidates,
       cancelIds,
       (id) => labels.get(id) ?? `episode ${id}`,
+      (id) => infoByEpisode.get(id),
       dryRun,
       counts,
       push,
@@ -1246,7 +1314,11 @@ async function sweepSonarr(
     );
 
     for (const f of filesToDelete) {
-      push("action", `[${conn.name}] ${dryRun ? "Would delete" : "Delete"} file for ${f.label} (${f.reason}).`);
+      push(
+        "action",
+        `[${conn.name}] ${dryRun ? "Would delete" : "Delete"} file for ${f.label} ` +
+          `(${describeReason(f.reason, [infoByEpisode.get(f.arrEpisodeId)])}).`
+      );
       if (dryRun) counts.deletedFiles++;
     }
     if (!dryRun) {
