@@ -696,6 +696,55 @@ describe("sweepSonarr", () => {
     expect(eps.slice(0, 2).every((e) => !e.hasFile && e.episodeFileId === null)).toBe(true);
   });
 
+  it.each([true, false])(
+    "counts a file shared by several episodes once (applyChanges: %s)",
+    async (applyChanges) => {
+      // Sonarr fails the whole bulk delete when an id is repeated.
+      await makeSettings({ applyChanges, deleteFiles: true, searchAtEnd: false });
+      const conn = await makeConnection({ type: "SONARR" });
+      const show = await makeMediaItem(conn.id, { type: "TV", arrId: 1, title: "Show" });
+      const files = [901, 901, 902];
+      for (const [i, episodeFileId] of files.entries()) {
+        await makeEpisode(show.id, {
+          arrEpisodeId: 101 + i,
+          episodeNumber: 1 + i,
+          monitored: true,
+          onStreaming: true,
+          episodeFileId,
+        });
+      }
+
+      const run = await sweepAndWait();
+      expect(run.status).toBe("SUCCESS");
+      expect(run.deletedFiles).toBe(2);
+      expect(callsTo("deleteEpisodeFiles").map((c) => c.args)).toEqual(
+        applyChanges ? [[[901, 902]]] : []
+      );
+      expect(await prisma.episode.count({ where: { hasFile: true } })).toBe(applyChanges ? 0 : 3);
+    }
+  );
+
+  it("does not split a shared file across two batches", async () => {
+    await makeSettings({ applyChanges: true, deleteFiles: true, searchAtEnd: false });
+    const conn = await makeConnection({ type: "SONARR" });
+    const show = await makeMediaItem(conn.id, { type: "TV", arrId: 1, title: "Show" });
+    // 201 episodes over 200 files, the first and last sharing one.
+    for (let i = 0; i <= 200; i++) {
+      await makeEpisode(show.id, {
+        arrEpisodeId: 1000 + i,
+        episodeNumber: 1 + i,
+        monitored: true,
+        onStreaming: true,
+        episodeFileId: 5000 + (i % 200),
+      });
+    }
+
+    const run = await sweepAndWait();
+    expect(run.deletedFiles).toBe(200);
+    expect(callsTo("deleteEpisodeFiles")).toHaveLength(1);
+    expect(await prisma.episode.count({ where: { hasFile: true } })).toBe(0);
+  });
+
   it("never re-monitors an episode whose streaming status is unknown", async () => {
     await makeSettings({ applyChanges: true, searchAtEnd: false });
     const conn = await makeConnection({ type: "SONARR" });

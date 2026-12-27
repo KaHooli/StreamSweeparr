@@ -778,7 +778,7 @@ export function planEpisodeSearch(
  * the whole set instead of once per title.
  */
 interface PendingFileDelete {
-  /** MediaItem / Episode row id, updated once the delete succeeds. */
+  /** MediaItem row id, updated once the delete succeeds. */
   rowId: number;
   /** Radarr movieFileId or Sonarr episodeFileId. */
   fileId: number;
@@ -1211,7 +1211,8 @@ async function sweepSonarr(
     /** Of `toUnmonitor`, how many are on an assumption, for the run log. */
     let assumedUnmonitors = 0;
     const toRemonitor: number[] = [];
-    const filesToDelete: (PendingFileDelete & { arrEpisodeId: number })[] = [];
+    /** One entry per episode, so episodes sharing a file repeat its id. */
+    const filesToDelete: (Omit<PendingFileDelete, "rowId"> & { arrEpisodeId: number })[] = [];
     const seasonEpisodes: SeasonEpisode[] = [];
     /** Sonarr episode ids whose download this sweep is cancelling, and why. */
     const cancelIds = new Map<number, CancelReason>();
@@ -1250,7 +1251,6 @@ async function sweepSonarr(
 
       if (plan.deleteFile && ep.episodeFileId) {
         filesToDelete.push({
-          rowId: ep.id,
           arrEpisodeId: ep.arrEpisodeId,
           fileId: ep.episodeFileId,
           label: `${s.title} S${ep.seasonNumber}E${ep.episodeNumber}`,
@@ -1319,16 +1319,27 @@ async function sweepSonarr(
         `[${conn.name}] ${dryRun ? "Would delete" : "Delete"} file for ${f.label} ` +
           `(${describeReason(f.reason, [infoByEpisode.get(f.arrEpisodeId)])}).`
       );
-      if (dryRun) counts.deletedFiles++;
     }
-    if (!dryRun) {
-      for (const batch of chunk(filesToDelete, BATCH)) {
+    // Per file, not per episode: a double episode is one file that two or more
+    // episodes point at. Sonarr looks the ids up and rejects the *whole* batch
+    // unless it finds exactly as many rows as it was sent ("Expected query to
+    // return 200 rows but returned 197"), so a repeated id meant none of the
+    // files went. De-duplicated before chunking, or the two halves of a pair
+    // could land in different batches and the second would name a deleted file.
+    const fileIds = [...new Set(filesToDelete.map((f) => f.fileId))];
+    if (dryRun) {
+      counts.deletedFiles += fileIds.length;
+    } else {
+      for (const batch of chunk(fileIds, BATCH)) {
         await errors.attempt(
           `[${conn.name}] delete ${batch.length} episode file(s) of "${s.title}"`,
           async () => {
-            await client.deleteEpisodeFiles(batch.map((f) => f.fileId));
+            await client.deleteEpisodeFiles(batch);
+            // Matched on the file rather than on the episodes that asked for
+            // its deletion, so every episode sharing it is recorded as without
+            // one — including any this sweep was not deleting for.
             await prisma.episode.updateMany({
-              where: { id: { in: batch.map((f) => f.rowId) } },
+              where: { mediaId: s.id, episodeFileId: { in: batch } },
               data: { hasFile: false, episodeFileId: null },
             });
             counts.deletedFiles += batch.length;
