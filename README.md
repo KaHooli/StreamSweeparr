@@ -552,6 +552,7 @@ All of these live under **Settings → Run options**.
 | **Re-check newly aired episodes** | ✅ on | Watchmode usually takes a few days to list a new episode's services. While it hasn't, look the show up again once a day instead of waiting out the [cache window](#-keeping-api-usage-low). Costs a few credits per new episode. See below. |
 | **Assume newly aired episodes are on streaming** | ✅ on | Until Watchmode lists them, treat a new episode as being on the same services as the one before it — and, once a season's older episodes are all on your services, every remaining episode of that season, unaired ones included — so they're unmonitored instead of grabbed. The file and download options apply to them as to any other episode on streaming. See below. |
 | **Search monitored items at end of run** | ✅ on | Trigger a Sonarr/Radarr search once the sweep finishes, for everything still monitored that is **missing its file**. See below. |
+| **Searches per sweep** | No limit | Cap how many indexer searches that makes, so a big backlog is worked through over several sweeps. See below. |
 | **Change limit** | No limit | Stop a LIVE sweep, before it changes anything, if it would make more than this many changes. See below. |
 | **Grace period** | Act immediately | Wait this many days after a title joins or leaves your services before acting on it. See below. |
 | **Keep run logs for** | 90 days | Older runs are deleted after each sync or sweep. The 20 the Runs page lists are always kept. |
@@ -806,6 +807,25 @@ asking for one would be asking for something the show is switched off for.
 
 Movies have no equivalent grouping — a film is one query however you ask — so on
 the Radarr side only the missing-file rule applies.
+
+**A big backlog can be spread out.** Even so, a library missing thousands of
+episodes can mean over a thousand indexer queries at the end of *every* sweep.
+Set **Searches per sweep** to cap that. Each season search, episode search and
+movie counts as one, and all your Sonarr and Radarr instances share the total.
+The next sweep carries on where this one stopped:
+
+1. titles that have just left streaming, and so were re-monitored;
+2. titles never searched for since you upgraded to a version with this setting;
+3. everything else, longest ago first.
+
+Sonarr and Radarr take turns, so a long list of episodes doesn't hold up your
+movies. Once everything has had a turn it starts again, in case a release has
+turned up since. The run log says how many searches are still waiting. A dry-run
+shows what would be searched next without using up anyone's turn.
+
+The cap also covers the sweep a webhook starts for a newly added title: a show
+with more seasons than the cap has the rest searched in later sweeps. It limits
+searches, not downloads — one season search can still bring in a whole season.
 
 </details>
 

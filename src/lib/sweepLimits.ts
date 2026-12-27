@@ -8,7 +8,9 @@
  */
 
 export const MAX_CHANGE_LIMIT = 100_000;
+export const MAX_SEARCH_LIMIT = 100_000;
 export const CHANGE_LIMIT_CHOICES = [0, 10, 25, 50, 100, 250, 500, 1000] as const;
+export const SEARCH_LIMIT_CHOICES = [0, 10, 25, 50, 100, 250, 500] as const;
 
 export const MAX_GRACE_DAYS = 30;
 export const GRACE_DAY_CHOICES = [0, 1, 2, 3, 5, 7, 14, 30] as const;

@@ -200,6 +200,7 @@ async function configInfo(): Promise<ConfigInfo | null> {
       recheckNewEpisodes: s.recheckNewEpisodes,
       assumeNewEpisodesStream: s.assumeNewEpisodesStream,
       searchAtEnd: s.searchAtEnd,
+      searchLimit: s.searchLimit,
       sweepChangeLimit: s.sweepChangeLimit,
       streamingGraceDays: s.streamingGraceDays,
       runLogRetentionDays: s.runLogRetentionDays,

@@ -6,7 +6,9 @@ import {
   planQueueRemovals,
   planSeasons,
   planSeriesMonitored,
-  planEpisodeSearch,
+  planEpisodeSearch as listEpisodeSearches,
+  takeSearches,
+  type Search,
   serviceNames,
   type ItemPlan,
   type QueueCandidate,
@@ -608,6 +610,18 @@ const want = (over: Partial<SearchEpisode> = {}): SearchEpisode => ({
 /** One series' worth of episodes, as the query hands them over. */
 const show = (episodes: SearchEpisode[], arrId = 1) => [{ arrId, episodes }];
 
+/** The searches grouped by kind, the way they are sent. */
+const planEpisodeSearch = (...args: Parameters<typeof listEpisodeSearches>) => {
+  const all = listEpisodeSearches(...args);
+  return {
+    seasons: all
+      .filter((s) => s.kind === "season")
+      .map((s) => ({ arrId: s.arrId, seasonNumber: s.seasonNumber, episodes: s.itemIds.length })),
+    episodeIds: all.filter((s) => s.kind === "episode").flatMap((s) => s.itemIds),
+    total: all.reduce((n, s) => n + s.itemIds.length, 0),
+  };
+};
+
 describe("planEpisodeSearch — what is worth searching at all", () => {
   it("skips episodes that already have a file", () => {
     // A search could only find an upgrade for these, which is not what the
@@ -763,5 +777,61 @@ describe("filesStillWanted", () => {
       { episodeFileId: null, keep: true },
     ]);
     expect([...wanted]).toEqual([1]);
+  });
+});
+
+describe("takeSearches", () => {
+  const search = (arrId: number, over: Partial<Search> = {}): Search => ({
+    kind: "movie",
+    arrId,
+    itemIds: [arrId],
+    lastSearchedAt: null,
+    first: false,
+    ...over,
+  });
+  const ids = (lists: Search[][]) => lists.map((l) => l.map((s) => s.arrId));
+  const day = (n: number) => new Date(Date.UTC(2026, 0, n));
+
+  it("takes everything, in library order, with no limit", () => {
+    const lists = [[search(1, { lastSearchedAt: day(2) }), search(2, { first: true })], [search(3)]];
+    expect(takeSearches(lists, 0)).toEqual(lists);
+  });
+
+  it("takes re-monitored first, then never searched, then longest ago", () => {
+    const list = [
+      search(1, { lastSearchedAt: day(3) }),
+      search(2, { lastSearchedAt: day(1) }),
+      search(3),
+      search(4, { lastSearchedAt: day(9), first: true }),
+    ];
+    expect(ids(takeSearches([list], 4))).toEqual([[4, 3, 2, 1]]);
+    expect(ids(takeSearches([list], 2))).toEqual([[4, 3]]);
+  });
+
+  it("shares the limit, so a long list cannot hold up a short one", () => {
+    const long = [1, 2, 3, 4, 5].map((n) => search(n));
+    expect(ids(takeSearches([long, [search(10), search(11)]], 4))).toEqual([[1, 2], [10, 11]]);
+    // What one connection does not need goes to the other.
+    expect(ids(takeSearches([long, [search(10)]], 4))).toEqual([[1, 2, 3], [10]]);
+    expect(ids(takeSearches([[], long], 2))).toEqual([[], [1, 2]]);
+  });
+});
+
+describe("planEpisodeSearch — a season's place in the queue", () => {
+  const when = new Date("2026-01-01T00:00:00Z");
+
+  it("counts as never searched while any missing episode is", () => {
+    const [both] = listEpisodeSearches(
+      show([want({ lastSearchedAt: when }), want({ lastSearchedAt: when })]),
+      NOW
+    );
+    expect(both.lastSearchedAt).toEqual(when);
+    const [one] = listEpisodeSearches(show([want({ lastSearchedAt: when }), want()]), NOW);
+    expect(one.lastSearchedAt).toBeNull();
+  });
+
+  it("goes first when any missing episode was re-monitored", () => {
+    const [season] = listEpisodeSearches(show([want(), want({ searchFirst: true })]), NOW);
+    expect(season).toMatchObject({ kind: "season", first: true });
   });
 });

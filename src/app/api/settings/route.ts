@@ -31,9 +31,11 @@ import {
 import { NOTIFY_KINDS, type NotifyKind } from "@/lib/notifyKinds";
 import {
   CHANGE_LIMIT_CHOICES,
+  SEARCH_LIMIT_CHOICES,
   GRACE_DAY_CHOICES,
   RETENTION_DAY_CHOICES,
   MAX_CHANGE_LIMIT,
+  MAX_SEARCH_LIMIT,
   MAX_GRACE_DAYS,
   MAX_RETENTION_DAYS,
 } from "@/lib/sweepLimits";
@@ -100,6 +102,7 @@ const settingsSchema = z.object({
   notifyOnFailure: z.boolean().optional(),
   notifyOnDelete: z.boolean().optional(),
   searchAtEnd: z.boolean().optional(),
+  searchLimit: z.number().int().min(0).max(MAX_SEARCH_LIMIT).optional(),
   removeMissingTmdbMovies: z.boolean().optional(),
   applyChanges: z.boolean().optional(),
   // Scheduled sweeps.
@@ -181,6 +184,8 @@ function serialize(
     notifyOnFailure: s.notifyOnFailure,
     notifyOnDelete: s.notifyOnDelete,
     searchAtEnd: s.searchAtEnd,
+    searchLimit: s.searchLimit,
+    searchLimitChoices: [...SEARCH_LIMIT_CHOICES],
     removeMissingTmdbMovies: s.removeMissingTmdbMovies,
     applyChanges: s.applyChanges,
     // Scheduled sweeps: the stored schedule plus when it will next fire, and
@@ -299,6 +304,7 @@ export const PATCH = withGuard(requireAdmin, async (_session, req: NextRequest) 
   if (p.clearNotifyUrl) data.notifyUrl = null;
   if (p.notifyOnFailure !== undefined) data.notifyOnFailure = p.notifyOnFailure;
   if (p.notifyOnDelete !== undefined) data.notifyOnDelete = p.notifyOnDelete;
+  if (p.searchLimit !== undefined) data.searchLimit = p.searchLimit;
   if (p.searchAtEnd !== undefined) data.searchAtEnd = p.searchAtEnd;
   if (p.removeMissingTmdbMovies !== undefined)
     data.removeMissingTmdbMovies = p.removeMissingTmdbMovies;

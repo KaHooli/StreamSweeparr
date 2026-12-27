@@ -102,6 +102,9 @@ model Settings {
   cancelQueuedDownloads Boolean @default(false)
   // Trigger a search for all monitored items at the end of a run.
   searchAtEnd       Boolean  @default(true)
+  // Most indexer queries that search may make in one sweep, over all
+  // connections; the rest wait their turn. 0 = no limit.
+  searchLimit       Int      @default(0)
   // Remove movies from Radarr when TMDB reports their id no longer exists.
   removeMissingTmdbMovies Boolean @default(true)
   // Perform destructive changes. When false the run is a dry-run (preview only).
@@ -389,6 +392,11 @@ model MediaItem {
   // Bytes Radarr reports for the movie's file. A double rather than a BigInt:
   // exact far past any real file, and it survives JSON.stringify.
   sizeOnDisk     Float?
+  // Movies only: when a sweep last searched for it, and whether it was
+  // re-monitored since. Together they order the queue `Settings.searchLimit`
+  // works through — see takeSearches() in lib/sweep.ts.
+  lastSearchedAt DateTime?
+  searchFirst    Boolean   @default(false)
 
   // Aggregated streaming state.
   onStreaming    Boolean   @default(false)
@@ -469,6 +477,10 @@ model Episode {
   // passes, and when that answer last flipped. See `MediaItem.lastAnswer`.
   lastAnswer       Boolean?
   answerChangedAt  DateTime?
+  // See `MediaItem.lastSearchedAt`. Carried over by sync, which replaces these
+  // rows on every pass.
+  lastSearchedAt   DateTime?
+  searchFirst      Boolean   @default(false)
   // `onStreaming` here is an assumption, not a provider answer: the episode is
   // newly aired (or not yet aired) and borrowed the services of a confirmed
   // episode while Watchmode catches up (Settings.assumeNewEpisodesStream). The
