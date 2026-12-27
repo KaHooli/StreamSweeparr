@@ -30,7 +30,8 @@
  *      is still missing a file, grouping episodes into season searches wherever
  *      that cannot pull back an episode the sweep just unmonitored. Searching
  *      per episode is what an indexer feels, so this is where the run's cost to
- *      the outside world is decided — see `planEpisodeSearch`.
+ *      the outside world is decided — see `planEpisodeSearch`, and
+ *      `takeSearches` for how `searchLimit` spreads it over several sweeps.
  *
  * A run always syncs first so decisions are based on fresh data. When
  * `applyChanges` is false the run is a dry-run: it records what *would* happen
@@ -294,13 +295,31 @@ async function sweepBody(
         ? "Triggering search for the monitored items among these titles…"
         : "Triggering search for all monitored items…"
     );
+    // Everything wanted is listed before anything is sent, because the limit is
+    // shared: how much of it Radarr may use depends on what Sonarr has waiting.
+    const wanted: Search[][] = [];
     for (const conn of connections) {
       await checkAbort();
       const arrIds = scope?.get(conn.id);
+      let list: Search[] = [];
+      await errors.attempt(`[${conn.name}] search`, async () => {
+        list = await (conn.type === "RADARR" ? radarrSearches : sonarrSearches)(conn.id, arrIds);
+      });
+      wanted.push(list);
+    }
+    const chosen = takeSearches(wanted, settings.searchLimit);
+    for (const [i, conn] of connections.entries()) {
+      await checkAbort();
       await errors.attempt(`[${conn.name}] search`, () =>
-        conn.type === "RADARR"
-          ? searchRadarr(conn, dryRun, counts, push, arrIds)
-          : searchSonarr(conn, dryRun, counts, push, arrIds)
+        runSearches(conn, chosen[i], dryRun, counts, push)
+      );
+    }
+    const waiting = wanted.flat().length - chosen.flat().length;
+    if (waiting) {
+      push(
+        "info",
+        `Search limit of ${settings.searchLimit} reached; ${waiting} more search(es) ` +
+          `left for later sweeps.`
       );
     }
   }
@@ -797,7 +816,7 @@ export function planSeriesMonitored(
 }
 
 /** One episode as the end-of-run search sees it. */
-export interface SearchEpisode {
+export interface SearchEpisode extends SearchHistory {
   arrEpisodeId: number;
   seasonNumber: number;
   monitored: boolean;
@@ -806,22 +825,73 @@ export interface SearchEpisode {
   airDateUtc: Date | null;
 }
 
-/** A season searched with one query instead of one per episode. */
-export interface SeasonSearch {
-  /** Sonarr's series id. */
+/** One indexer query the end-of-run search wants to make. */
+export interface Search {
+  /** What to hand the *arr: a whole season, one episode or one movie. */
+  kind: "season" | "episode" | "movie";
+  /** Sonarr's series id, or Radarr's movie id. */
   arrId: number;
-  seasonNumber: number;
-  /** How many episodes this single query stands in for, for the run counts. */
-  episodes: number;
+  /** Seasons only. */
+  seasonNumber?: number;
+  /** The *arr ids of the missing items it covers. */
+  itemIds: number[];
+  /** When it was last searched for; null if any of it never has been. */
+  lastSearchedAt: Date | null;
+  /** Holds something re-monitored and not yet searched for. */
+  first: boolean;
 }
 
-/** What the end-of-run search should ask one Sonarr instance for. */
-export interface EpisodeSearchPlan {
-  seasons: SeasonSearch[];
-  /** Episodes searched one by one, by Sonarr episode id. */
-  episodeIds: number[];
-  /** Episodes covered either way — what `searchedItems` counts. */
-  total: number;
+/** How a sweep's search history is stored on a row. */
+export interface SearchHistory {
+  lastSearchedAt?: Date | null;
+  searchFirst?: boolean;
+}
+
+/** Combine the histories of the items one search covers. */
+function searchHistory(items: SearchHistory[]): Pick<Search, "lastSearchedAt" | "first"> {
+  let oldest: Date | null = null;
+  let never = false;
+  for (const { lastSearchedAt } of items) {
+    if (!lastSearchedAt) never = true;
+    else if (!oldest || lastSearchedAt < oldest) oldest = lastSearchedAt;
+  }
+  return { lastSearchedAt: never ? null : oldest, first: items.some((i) => !!i.searchFirst) };
+}
+
+/**
+ * Choose which searches this sweep makes, given one list per connection. Pure.
+ *
+ * `limit` counts indexer queries, because that is what an indexer limits: a
+ * season of twenty episodes costs the same one query as a film. It is shared by
+ * every connection, since they usually sit in front of the same indexers.
+ *
+ * With a limit, the order is what makes it a queue rather than a wall. Taking
+ * the first N in library order would ask for the same N on every sweep and never
+ * reach the rest, so the searches go least recently made first:
+ *
+ *   1. anything just re-monitored — it has left streaming, so the user can no
+ *      longer watch it, and it must not wait behind an old backlog;
+ *   2. what has never been searched for;
+ *   3. the rest, longest ago first.
+ *
+ * Ties are broken by position within each connection, which alternates between
+ * them; otherwise a large Sonarr backlog would hold every movie up behind it.
+ *
+ * Without a limit everything is searched, in library order.
+ */
+export function takeSearches(perConnection: Search[][], limit: number): Search[][] {
+  if (limit <= 0) return perConnection;
+  // Never searched sorts as the beginning of time, ahead of any real date.
+  const age = (s: Search) => s.lastSearchedAt?.getTime() ?? 0;
+  const order = (a: Search, b: Search) => Number(b.first) - Number(a.first) || age(a) - age(b);
+
+  const queue = perConnection
+    .flatMap((list, conn) =>
+      [...list].sort(order).map((search, position) => ({ search, conn, position }))
+    )
+    .sort((a, b) => order(a.search, b.search) || a.position - b.position)
+    .slice(0, limit);
+  return perConnection.map((_, conn) => queue.filter((q) => q.conn === conn).map((q) => q.search));
 }
 
 /**
@@ -862,16 +932,15 @@ export interface EpisodeSearchPlan {
 export function planEpisodeSearch(
   series: { arrId: number; episodes: SearchEpisode[] }[],
   now: Date
-): EpisodeSearchPlan {
+): Search[] {
   const hasAired = (e: SearchEpisode) =>
     e.airDateUtc !== null && e.airDateUtc.getTime() <= now.getTime();
 
-  const seasons: SeasonSearch[] = [];
-  const episodeIds: number[] = [];
+  const out: Search[] = [];
 
-  for (const s of series) {
+  for (const { arrId, episodes } of series) {
     const bySeason = new Map<number, SearchEpisode[]>();
-    for (const ep of s.episodes) {
+    for (const ep of episodes) {
       const list = bySeason.get(ep.seasonNumber);
       if (list) list.push(ep);
       else bySeason.set(ep.seasonNumber, [ep]);
@@ -880,20 +949,17 @@ export function planEpisodeSearch(
     // Season order, so the commands and the run log follow the show.
     for (const [seasonNumber, eps] of [...bySeason.entries()].sort(([a], [b]) => a - b)) {
       const wanted = eps.filter((e) => e.monitored && !e.hasFile && hasAired(e));
-      if (!wanted.length) continue;
       if (wanted.length > 1 && eps.every((e) => e.monitored)) {
-        seasons.push({ arrId: s.arrId, seasonNumber, episodes: wanted.length });
+        const itemIds = wanted.map((e) => e.arrEpisodeId);
+        out.push({ kind: "season", arrId, seasonNumber, itemIds, ...searchHistory(wanted) });
       } else {
-        for (const e of wanted) episodeIds.push(e.arrEpisodeId);
+        for (const e of wanted) {
+          out.push({ kind: "episode", arrId, itemIds: [e.arrEpisodeId], ...searchHistory([e]) });
+        }
       }
     }
   }
-
-  return {
-    seasons,
-    episodeIds,
-    total: episodeIds.length + seasons.reduce((n, s) => n + s.episodes, 0),
-  };
+  return out;
 }
 
 /**
@@ -1294,7 +1360,7 @@ async function applyRadarrMonitoring(
       );
       await prisma.mediaItem.updateMany({
         where: { id: { in: batch.map((m) => m.rowId) } },
-        data: { monitored },
+        data: { monitored, searchFirst: monitored },
       });
       return true;
     });
@@ -1578,7 +1644,7 @@ async function sweepSonarr(
           await client.setEpisodeMonitored(toRemonitor, true);
           await prisma.episode.updateMany({
             where: { mediaId: s.id, arrEpisodeId: { in: toRemonitor } },
-            data: { monitored: true },
+            data: { monitored: true, searchFirst: true },
           });
         });
       }
@@ -1733,53 +1799,35 @@ async function reconcileSeasons(
   }
 }
 
-async function searchRadarr(
-  conn: { id: number; name: string; baseUrl: string; apiKey: string },
-  dryRun: boolean,
-  counts: RunCounts,
-  push: Push,
-  arrIds?: number[]
-) {
-  const client = new RadarrClient(conn.baseUrl, conn.apiKey);
+/** Every search one Radarr instance could be asked to make. */
+async function radarrSearches(connectionId: number, arrIds?: number[]): Promise<Search[]> {
   // `hasFile: false` for the reason planEpisodeSearch spells out: a movie that
   // is already on disk can only be searched for an upgrade, which is not what
   // this run is for. Radarr has no cheaper shape than one search per movie —
   // a movie is one query however it is asked for — so this filter is the whole
   // saving on this side.
-  const monitored = await prisma.mediaItem.findMany({
+  const movies = await prisma.mediaItem.findMany({
     where: {
-      connectionId: conn.id,
+      connectionId,
       type: "MOVIE",
       monitored: true,
       hasFile: false,
       skipped: false,
       ...arrIdFilter(arrIds),
     },
-    select: { arrId: true },
+    orderBy: { arrId: "asc" },
+    select: { arrId: true, lastSearchedAt: true, searchFirst: true },
   });
-  const ids = monitored.map((m) => m.arrId);
-  if (!ids.length) return;
-  push("action", `[${conn.name}] Search ${ids.length} monitored movie(s) with no file.`);
-  counts.searchedItems += ids.length;
-  if (!dryRun) {
-    // Chunked for the same reason the episode search is: a whole library's
-    // worth of ids in one MoviesSearch command is a request big enough for a
-    // proxy in front of Radarr to reject, and every other bulk call this sweep
-    // makes is already batched.
-    for (const batch of chunk(ids, BATCH)) {
-      await client.searchMovies(batch);
-    }
-  }
+  return movies.map((m) => ({
+    kind: "movie",
+    arrId: m.arrId,
+    itemIds: [m.arrId],
+    ...searchHistory([m]),
+  }));
 }
 
-async function searchSonarr(
-  conn: { id: number; name: string; baseUrl: string; apiKey: string },
-  dryRun: boolean,
-  counts: RunCounts,
-  push: Push,
-  arrIds?: number[]
-) {
-  const client = new SonarrClient(conn.baseUrl, conn.apiKey);
+/** Every search one Sonarr instance could be asked to make. */
+async function sonarrSearches(connectionId: number, arrIds?: number[]): Promise<Search[]> {
   // Every episode of every in-scope series, not only the ones being searched:
   // whether a season may be searched as a season turns on the episodes left
   // *out* of the search as much as on the ones in it. Still a narrow select,
@@ -1793,7 +1841,7 @@ async function searchSonarr(
   // written, so what is counted here is the pre-sweep answer — the same
   // approximation every dry-run count carries.
   // `monitored: true` is the series' own flag, gating its episodes the way
-  // `searchRadarr` gates a movie. Sonarr reads a monitored episode of an
+  // `radarrSearches` gates a movie. Sonarr reads a monitored episode of an
   // unmonitored series as unmonitored, so searching one asks for something the
   // show is switched off for.
   //
@@ -1806,7 +1854,7 @@ async function searchSonarr(
   // other step in the sweep respects.
   const series = await prisma.mediaItem.findMany({
     where: {
-      connectionId: conn.id,
+      connectionId,
       type: "TV",
       monitored: true,
       skipped: false,
@@ -1825,28 +1873,76 @@ async function searchSonarr(
           monitored: true,
           hasFile: true,
           airDateUtc: true,
+          lastSearchedAt: true,
+          searchFirst: true,
         },
       },
     },
   });
+  return planEpisodeSearch(series, new Date());
+}
 
-  const plan = planEpisodeSearch(series, new Date());
-  if (!plan.total) return;
+/** What a search writes back, so the next sweep takes its turn after the others. */
+const searchedNow = () => ({ lastSearchedAt: new Date(), searchFirst: false });
+
+/**
+ * Send the chosen searches to one connection.
+ *
+ * Each is recorded as soon as its command is accepted, so a run that fails half
+ * way neither repeats the ones that went through nor loses the ones that didn't.
+ * It is recorded with no limit set too: turning one on later then starts with
+ * what has waited longest.
+ */
+async function runSearches(
+  conn: { id: number; name: string; type: "SONARR" | "RADARR"; baseUrl: string; apiKey: string },
+  searches: Search[],
+  dryRun: boolean,
+  counts: RunCounts,
+  push: Push
+) {
+  if (!searches.length) return;
+  const of = (kind: Search["kind"]) => searches.filter((s) => s.kind === kind);
+  // The items covered, not the commands sent — a season search stands in for
+  // all of its own, and counting commands would read as a collapse in coverage.
+  const total = searches.reduce((n, s) => n + s.itemIds.length, 0);
+  counts.searchedItems += total;
+
+  // Id searches are chunked: a whole library's worth in one command is a request
+  // big enough for a proxy in front of the *arr to reject.
+  if (conn.type === "RADARR") {
+    push("action", `[${conn.name}] Search ${total} monitored movie(s) with no file.`);
+    if (dryRun) return;
+    const client = new RadarrClient(conn.baseUrl, conn.apiKey);
+    for (const batch of chunk(of("movie").map((s) => s.arrId), BATCH)) {
+      await client.searchMovies(batch);
+      await prisma.mediaItem.updateMany({
+        where: { connectionId: conn.id, type: "MOVIE", arrId: { in: batch } },
+        data: searchedNow(),
+      });
+    }
+    return;
+  }
+
+  const seasons = of("season");
+  const episodeIds = of("episode").flatMap((s) => s.itemIds);
   push(
     "action",
-    `[${conn.name}] Search ${plan.total} monitored episode(s) with no file: ` +
-      `${plan.seasons.length} season search(es), ${plan.episodeIds.length} episode search(es).`
+    `[${conn.name}] Search ${total} monitored episode(s) with no file: ` +
+      `${seasons.length} season search(es), ${episodeIds.length} episode search(es).`
   );
-  // The episodes covered, not the commands sent — a season search stands in for
-  // all of its own, and counting commands would read as a collapse in coverage.
-  counts.searchedItems += plan.total;
-  if (!dryRun) {
-    for (const season of plan.seasons) {
-      await client.searchSeason(season.arrId, season.seasonNumber);
-    }
-    // Chunk to avoid overly large command payloads.
-    for (const batch of chunk(plan.episodeIds, BATCH)) {
-      await client.searchEpisodes(batch);
-    }
+  if (dryRun) return;
+  const client = new SonarrClient(conn.baseUrl, conn.apiKey);
+  const record = (ids: number[]) =>
+    prisma.episode.updateMany({
+      where: { media: { connectionId: conn.id, type: "TV" }, arrEpisodeId: { in: ids } },
+      data: searchedNow(),
+    });
+  for (const season of seasons) {
+    await client.searchSeason(season.arrId, season.seasonNumber!);
+    await record(season.itemIds);
+  }
+  for (const batch of chunk(episodeIds, BATCH)) {
+    await client.searchEpisodes(batch);
+    await record(batch);
   }
 }

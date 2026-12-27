@@ -2023,3 +2023,69 @@ describe("space reclaimed", () => {
     expect(await sweepAndWait()).toMatchObject({ status: "SUCCESS", deletedFiles: 1, reclaimedBytes: 0 });
   });
 });
+
+describe("the search limit", () => {
+  const PAST = new Date("2020-01-01T00:00:00Z");
+  const missing = { onStreaming: false, hasFile: false, episodeFileId: null, airDateUtc: PAST };
+  const searched = () => callsTo("searchMovies").flatMap((c) => c.args[0] as number[]);
+
+  async function movies(n: number) {
+    const conn = await makeConnection();
+    for (let i = 1; i <= n; i++) await makeMediaItem(conn.id, { arrId: i, hasFile: false });
+    return conn;
+  }
+
+  it("works through a backlog over successive sweeps, then starts again", async () => {
+    await makeSettings({ applyChanges: true, searchLimit: 2 });
+    await movies(3);
+    const first = await sweepAndWait();
+    expect(first.searchedItems).toBe(2);
+    expect(JSON.stringify(first.log)).toContain("1 more search(es) left");
+    expect(searched()).toEqual([1, 2]);
+    await sweepAndWait();
+    expect(searched()).toEqual([1, 2, 3, 1]);
+  });
+
+  it("lets a title that just left streaming jump the queue", async () => {
+    await makeSettings({ applyChanges: true, searchLimit: 1 });
+    const conn = await movies(3);
+    await makeMediaItem(conn.id, { arrId: 9, monitored: false, hasFile: false });
+    await sweepAndWait();
+    expect(searched()).toEqual([9]);
+    // Once searched it takes its turn like the rest.
+    await sweepAndWait();
+    expect(searched()).toEqual([9, 1]);
+  });
+
+  it("does the same for an episode, and counts a season as one search", async () => {
+    await makeSettings({ applyChanges: true, searchLimit: 2 });
+    const conn = await makeConnection({ type: "SONARR" });
+    const show = await makeMediaItem(conn.id, { type: "TV", arrId: 7 });
+    for (const n of [1, 2, 3]) {
+      await makeEpisode(show.id, { arrEpisodeId: n, episodeNumber: n, ...missing });
+    }
+    for (const n of [4, 5, 6]) {
+      await makeEpisode(show.id, { arrEpisodeId: n, seasonNumber: n, episodeNumber: 1, ...missing });
+    }
+    await prisma.episode.update({
+      where: { mediaId_arrEpisodeId: { mediaId: show.id, arrEpisodeId: 6 } },
+      data: { monitored: false },
+    });
+    const run = await sweepAndWait();
+    expect(callsTo("searchSeason").map((c) => c.args)).toEqual([[7, 1]]);
+    expect(callsTo("searchEpisodes").map((c) => c.args)).toEqual([[[6]]]);
+    expect(run.searchedItems).toBe(4);
+    expect(await prisma.episode.count({ where: { lastSearchedAt: { not: null } } })).toBe(4);
+    expect(await prisma.episode.count({ where: { searchFirst: true } })).toBe(0);
+  });
+
+  it("uses up nobody's turn in a dry-run or when the search is refused", async () => {
+    await makeSettings({ applyChanges: false, searchLimit: 2 });
+    await movies(3);
+    expect((await sweepAndWait()).searchedItems).toBe(2);
+    await makeSettings({ applyChanges: true });
+    failing.add("radarr.searchMovies");
+    expect((await sweepAndWait()).status).toBe("FAILED");
+    expect(await prisma.mediaItem.count({ where: { lastSearchedAt: { not: null } } })).toBe(0);
+  });
+});

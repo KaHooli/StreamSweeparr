@@ -74,6 +74,17 @@ export function OptionsCard({ settings, onChange }: CardProps) {
         checked={settings.searchAtEnd}
         onChange={(v) => set({ searchAtEnd: v })}
       />
+      {settings.searchAtEnd && (
+        <Choice
+          id="search-limit"
+          title="Searches per sweep"
+          desc="Work through a backlog a bit at a time instead of searching for everything at once. A season, an episode or a movie counts as one search. Titles that have just left streaming go first, then whatever has waited longest."
+          value={settings.searchLimit}
+          choices={settings.searchLimitChoices}
+          label={(n) => (n ? `Up to ${n}` : "No limit")}
+          onChange={(v) => set({ searchLimit: v })}
+        />
+      )}
       <Choice
         id="sweep-change-limit"
         title="Change limit"

@@ -161,6 +161,7 @@ const info: SystemInfo = {
     recheckNewEpisodes: true,
     assumeNewEpisodesStream: true,
     searchAtEnd: true,
+    searchLimit: 50,
     sweepChangeLimit: 100,
     streamingGraceDays: 0,
     runLogRetentionDays: 90,

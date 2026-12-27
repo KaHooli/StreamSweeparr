@@ -85,6 +85,7 @@ export interface ConfigInfo {
   recheckNewEpisodes: boolean;
   assumeNewEpisodesStream: boolean;
   searchAtEnd: boolean;
+  searchLimit: number;
   sweepChangeLimit: number;
   streamingGraceDays: number;
   runLogRetentionDays: number;
@@ -346,6 +347,7 @@ export function buildDiagnosticsText(info: SystemInfo): string {
     row("Re-check newly aired episodes", yesNo(cfg.recheckNewEpisodes));
     row("Assume newly aired episodes stream", yesNo(cfg.assumeNewEpisodesStream));
     row("Search at end", yesNo(cfg.searchAtEnd));
+    row("Search limit", cfg.searchLimit || "none");
     row("Change limit", cfg.sweepChangeLimit || "none");
     row("Grace period", cfg.streamingGraceDays ? `${cfg.streamingGraceDays} day(s)` : "none");
     row("Keep run logs", cfg.runLogRetentionDays ? `${cfg.runLogRetentionDays} day(s)` : "forever");

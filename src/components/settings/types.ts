@@ -69,6 +69,9 @@ export interface SettingsDto {
   notifyOnFailure: boolean;
   notifyOnDelete: boolean;
   searchAtEnd: boolean;
+  /** Most indexer searches one sweep may make. 0 = no limit. */
+  searchLimit: number;
+  searchLimitChoices: number[];
   removeMissingTmdbMovies: boolean;
   applyChanges: boolean;
   sweepScheduleEnabled: boolean;

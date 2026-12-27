@@ -220,6 +220,7 @@ export function InfoCard() {
               value={yesNo(cfg.assumeNewEpisodesStream)}
             />
             <Row label="Search at end" value={yesNo(cfg.searchAtEnd)} />
+            <Row label="Search limit" value={cfg.searchLimit || "none"} />
             <Row label="Change limit" value={cfg.sweepChangeLimit || "none"} />
             <Row
               label="Grace period"

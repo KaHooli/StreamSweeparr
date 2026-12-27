@@ -1198,3 +1198,18 @@ describe("runSync — when an answer last changed", () => {
     expect((await ep()).answerChangedAt).toEqual(flipped);
   });
 });
+
+it("carries an episode's place in the search queue through a sync", async () => {
+  await watchmodeMovieSettings();
+  await makeConnection({ type: "SONARR" });
+  sonarrSeries = [{ id: 1, title: "Show", monitored: true, tmdbId: 5, tags: [], images: [] }];
+  sonarrEpisodes = {
+    1: [{ id: 11, seriesId: 1, seasonNumber: 1, episodeNumber: 1, monitored: true, hasFile: false, airDateUtc: "2020-01-01T00:00:00Z" }],
+  };
+  await runSync();
+  const lastSearchedAt = new Date("2026-01-01T00:00:00Z");
+  await prisma.episode.updateMany({ data: { lastSearchedAt, searchFirst: true } });
+  await runSync();
+  // The rows are replaced on every sync; losing this would restart the queue.
+  expect(await prisma.episode.findFirstOrThrow()).toMatchObject({ lastSearchedAt, searchFirst: true });
+});

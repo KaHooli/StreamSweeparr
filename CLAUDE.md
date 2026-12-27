@@ -139,7 +139,7 @@ src/
 | TMDB client | `lib/tmdb.ts` |
 | Sonarr / Radarr / Seerr clients | `lib/arr.ts` |
 | Title ID map (TMDB/IMDB → Watchmode, CSV import) | `lib/titlemap.ts` |
-| Change limit, grace period, log retention: the pure rules | `lib/sweepLimits.ts` |
+| Change limit, search limit choices, grace period, log retention: the pure rules | `lib/sweepLimits.ts` |
 | Notifications about finished runs / the service list the UI shares | `lib/notify.ts`, `lib/notifyKinds.ts` |
 | Scheduled sweeps: pure interval maths / the timer | `lib/schedule.ts`, `lib/scheduler.ts` |
 | Webhook sweeps: payload parsing + shared secret / the URLs the UI builds | `lib/webhook.ts`, `lib/webhookUrl.ts` |
@@ -432,6 +432,12 @@ titles just changed. It also skips the changes feed and must never advance
 `watchmodeChangesCursor` — moving the cursor after looking at three series would
 mark every other change in the feed as seen. For the same reason it does not
 prune: a pass that never saw the rest of the library cannot conclude it is gone.
+
+Indexer queries are the other scarce resource. `searchLimit` caps the end-of-run
+search in *queries*, across every connection, and `takeSearches` picks the least
+recently searched. That only works while `lastSearchedAt` / `searchFirst` survive
+between sweeps, so sync has to carry them over when it replaces `Episode` rows,
+and anything that re-monitors a title has to set `searchFirst`.
 
 If you add a provider call, say in its docblock what bounds how often it runs.
 

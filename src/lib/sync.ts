@@ -1576,15 +1576,21 @@ async function syncSonarr(
       },
     });
 
-    // The rows below replace the stored ones, so each episode's answer history
-    // has to be read out first or every sync would start it over. Three narrow
-    // columns, for the reason sweepSonarr gives about `streamingInfo`.
+    // The rows below replace the stored ones, so each episode's answer and search
+    // history has to be read out first or every sync would start it over. A few
+    // narrow columns, for the reason sweepSonarr gives about `streamingInfo`.
     const histories = new Map(
       existing
         ? (
             await prisma.episode.findMany({
               where: { mediaId: existing.id },
-              select: { arrEpisodeId: true, lastAnswer: true, answerChangedAt: true },
+              select: {
+                arrEpisodeId: true,
+                lastAnswer: true,
+                answerChangedAt: true,
+                lastSearchedAt: true,
+                searchFirst: true,
+              },
             })
           ).map((e) => [e.arrEpisodeId, e])
         : []
@@ -1622,6 +1628,8 @@ async function syncSonarr(
         streamingUnknown: episodeUnknown,
         streamingInferred: !!assumedSources,
         streamingInfo: asJson(matched),
+        lastSearchedAt: histories.get(ep.id)?.lastSearchedAt ?? null,
+        searchFirst: histories.get(ep.id)?.searchFirst ?? false,
         ...nextAnswerHistory(
           histories.get(ep.id),
           episodeUnknown || assumedSources ? null : onStreaming,
