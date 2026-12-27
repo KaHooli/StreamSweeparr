@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   describeReason,
   planItem,
+  filesStillWanted,
   planQueueRemovals,
   planSeasons,
   planSeriesMonitored,
@@ -734,5 +735,33 @@ describe("naming the matched services in the run log", () => {
     expect(describeReason("on streaming", [on("HBO Max")])).toBe("on streaming; HBO Max");
     expect(describeReason("on streaming", [null])).toBe("on streaming");
     expect(describeReason("unmonitored", [on("HBO Max")])).toBe("unmonitored");
+  });
+});
+
+describe("planItem — settling", () => {
+  it("does nothing at all while a changed answer is waited out", () => {
+    const settings = { deleteFiles: true, purgeUnmonitoredFiles: true, cancelQueuedDownloads: true };
+    for (const monitored of [true, false]) {
+      for (const onStreaming of [true, false]) {
+        expect(
+          planItem(
+            { monitored, onStreaming, streamingUnknown: false, hasFile: true, inQueue: true, settling: true },
+            settings
+          )
+        ).toEqual({ monitor: "none", deleteFile: null, cancelDownload: null });
+      }
+    }
+  });
+});
+
+describe("filesStillWanted", () => {
+  it("names a file as soon as one of its episodes is kept", () => {
+    const wanted = filesStillWanted([
+      { episodeFileId: 1, keep: false },
+      { episodeFileId: 1, keep: true },
+      { episodeFileId: 2, keep: false },
+      { episodeFileId: null, keep: true },
+    ]);
+    expect([...wanted]).toEqual([1]);
   });
 });

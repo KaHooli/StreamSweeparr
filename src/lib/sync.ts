@@ -14,6 +14,7 @@
  */
 
 import type { MediaType, Prisma } from "@/generated/prisma/client";
+import { createHash } from "node:crypto";
 import { prisma, getSettings } from "./db";
 import {
   ArrError,
@@ -25,12 +26,14 @@ import {
   SKIP_TAG_LABEL,
   type RadarrMovie,
   type SonarrEpisode,
+  type ArrTag,
 } from "./arr";
 import { WatchmodeClient, matchSources, type WatchmodeTitleSource } from "./watchmode";
 import { lookupWatchmodeId, refreshTitleMap } from "./titlemap";
 import { sanitizeExternalUrl } from "./urls";
 import { mapWithConcurrency, syncConcurrency } from "./concurrency";
 import { RunAbortedError, type CheckAbort } from "./jobs";
+import { nextAnswerHistory } from "./sweepLimits";
 import {
   TmdbClient,
   matchTmdbProviders,
@@ -73,6 +76,17 @@ export interface SyncResult {
   taggedSkipped: number;
   /** Movies whose TMDB id no longer resolves (candidates for removal). */
   tmdbMissingMovies: number;
+  /**
+   * Connections whose library could not be read. Their rows are whatever the
+   * last good sync left, so nothing may be decided from them this time round.
+   * Reported here and not repeated in `errors`.
+   */
+  failedConnections: { id: number; name: string; error: string }[];
+  /**
+   * Titles a scoped sync was asked for and could not fetch — the same problem,
+   * one title wide.
+   */
+  unrefreshedTitles: { connectionId: number; arrId: number }[];
   errors: string[];
 }
 
@@ -172,6 +186,35 @@ type MovieLookup =
        */
       ttlMs: number;
     };
+
+/**
+ * Fingerprint of the settings an availability answer was matched against.
+ *
+ * What is stored is "on *your* services", not everything the provider said, so
+ * a cached answer is only good while the selection behind it is unchanged.
+ * Kept per row rather than cleared when the settings are saved: ticking a
+ * service and unticking it again then costs nothing, and a sync stopped half way
+ * knows which titles it had already redone.
+ */
+export function availabilityKey(
+  provider: "tmdb" | "watchmode",
+  regions: string[],
+  services: number[],
+  types: string[]
+): string {
+  const parts = [
+    provider,
+    [...regions].sort(),
+    [...services].sort((a, b) => a - b),
+    [...types].sort(),
+  ];
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
+}
+
+/** Whether a stored answer was matched against different settings from `key`. */
+function matchedElsewhere(stored: string | null | undefined, key: string): boolean {
+  return !!stored && stored !== key;
+}
 
 /** How long a successful movie lookup stays good, per provider. */
 function movieTtlMs(lookup: MovieLookup): number {
@@ -564,6 +607,8 @@ export async function runSync(
     tvMissingLinks: 0,
     taggedSkipped: 0,
     tmdbMissingMovies: 0,
+    failedConnections: [],
+    unrefreshedTitles: [],
     errors,
   };
 
@@ -829,7 +874,11 @@ export async function runSync(
       // still worth syncing — but an abort is the run being told to stop, so it
       // has to escape this catch rather than be filed as a connection failure.
       if (e instanceof RunAbortedError) throw e;
-      errors.push(`[${conn.name}] ${(e as Error).message}`);
+      result.failedConnections.push({
+        id: conn.id,
+        name: conn.name,
+        error: (e as Error).message,
+      });
     }
   }
 
@@ -839,7 +888,17 @@ export async function runSync(
   //
   // A scoped sync must never advance it: it looked at a handful of series, so
   // moving the cursor would mark every *other* change in the feed as seen.
-  if (hasSonarr && wm && watchmodePlan === "paid" && !scopes) {
+  //
+  // Nor may a pass that could not read one of the instances: its series never
+  // saw the changes this feed just listed, and would wait out the whole cache
+  // window for them.
+  if (
+    hasSonarr &&
+    wm &&
+    watchmodePlan === "paid" &&
+    !scopes &&
+    !result.failedConnections.length
+  ) {
     await prisma.settings.update({
       where: { id: 1 },
       data: { watchmodeChangesCursor: syncStartedAt },
@@ -897,16 +956,15 @@ async function syncRadarr(
 ) {
   const client = new RadarrClient(conn.baseUrl, conn.apiKey);
   const movies = scope.arrIds
-    ? await fetchScoped(scope.arrIds, (id) => client.getMovie(id), conn, "movie", errors)
+    ? await fetchScoped(scope.arrIds, (id) => client.getMovie(id), conn, "movie", result)
     : await client.getMovies();
-  // Which tag ids mean "leave this title alone"? Tag lookup is a local *arr
-  // call, so it costs nothing against the streaming APIs.
-  let skipIds = new Set<number>();
-  try {
-    skipIds = resolveSkipTagIds(await client.getTags());
-  } catch (e) {
-    errors.push(`[${conn.name}] Could not read tags: ${(e as Error).message}`);
-  }
+  const skipIds = await readSkipTagIds(client);
+  const answerKey = availabilityKey(
+    lookup.kind,
+    lookup.regions,
+    lookup.kind === "tmdb" ? lookup.providerIds : lookup.serviceIds,
+    lookup.countedTypes
+  );
 
   // One read of the existing snapshot instead of a lookup per title. Used for
   // the freshness check and to carry cached availability forward on a skip.
@@ -923,6 +981,9 @@ async function syncRadarr(
       streamingInfo: true,
       tmdbMissing: true,
       skipped: true,
+      availabilityKey: true,
+      lastAnswer: true,
+      answerChangedAt: true,
     },
   });
   const existingByArrId = new Map(existingRows.map((r) => [r.arrId, r]));
@@ -948,6 +1009,7 @@ async function syncRadarr(
       monitored: movie.monitored,
       hasFile: movie.hasFile,
       movieFileId: movie.movieFile?.id ?? null,
+      sizeOnDisk: movie.movieFile?.size ?? null,
       lastSyncedAt: syncedAt,
     };
     const key = {
@@ -965,6 +1027,8 @@ async function syncRadarr(
         onStreaming: false,
         streamingUnknown: true,
         streamingInfo: [],
+        lastAnswer: null,
+        answerChangedAt: null,
       };
       await prisma.mediaItem.upsert({
         where: key,
@@ -988,6 +1052,7 @@ async function syncRadarr(
       !existing.skipped &&
       !existing.streamingUnknown &&
       !existing.tmdbMissing &&
+      !matchedElsewhere(existing.availabilityKey, answerKey) &&
       !!existing.providerSyncedAt &&
       now - existing.providerSyncedAt.getTime() < movieTtlMs(lookup);
 
@@ -1018,6 +1083,15 @@ async function syncRadarr(
       streamingInfo: asJson(answer.streamingInfo),
       // Only start the freshness clock on a lookup that actually answered.
       providerSyncedAt: answer.streamingUnknown ? null : syncedAt,
+      // Likewise only an answer moves the key. Left behind on a failure, it is
+      // how the next success still knows the settings changed in between.
+      ...(answer.streamingUnknown ? {} : { availabilityKey: answerKey }),
+      ...nextAnswerHistory(
+        existing,
+        answer.streamingUnknown ? null : onStreaming,
+        syncedAt,
+        matchedElsewhere(existing?.availabilityKey, answerKey)
+      ),
       ...(answer.watchmodeId !== undefined ? { watchmodeId: answer.watchmodeId } : {}),
     };
 
@@ -1206,14 +1280,10 @@ async function syncSonarr(
 ) {
   const client = new SonarrClient(conn.baseUrl, conn.apiKey);
   const seriesList = scope.arrIds
-    ? await fetchScoped(scope.arrIds, (id) => client.getSeriesById(id), conn, "series", errors)
+    ? await fetchScoped(scope.arrIds, (id) => client.getSeriesById(id), conn, "series", result)
     : await client.getSeries();
-  let skipIds = new Set<number>();
-  try {
-    skipIds = resolveSkipTagIds(await client.getTags());
-  } catch (e) {
-    errors.push(`[${conn.name}] Could not read tags: ${(e as Error).message}`);
-  }
+  const skipIds = await readSkipTagIds(client);
+  const answerKey = availabilityKey("watchmode", regions, serviceIds, countedTypes);
 
   // One read of the existing snapshot for the whole connection, without the
   // episode rows: those are only needed for series we end up skipping, and
@@ -1228,6 +1298,7 @@ async function syncSonarr(
       providerLinksSyncedAt: true,
       streamingUnknown: true,
       streamingInfo: true,
+      availabilityKey: true,
     },
   });
   const existingByArrId = new Map(existingRows.map((r) => [r.arrId, r]));
@@ -1327,8 +1398,10 @@ async function syncSonarr(
     }));
 
     // Decide whether we can skip the (metered) Watchmode episodes call.
+    const settingsChanged = matchedElsewhere(existing?.availabilityKey, answerKey);
     const fresh =
       !scope.force &&
+      !settingsChanged &&
       !!existing?.providerSyncedAt &&
       now - existing.providerSyncedAt.getTime() < ttlMs;
     const changed =
@@ -1484,6 +1557,7 @@ async function syncSonarr(
         skipped: false,
         lastSyncedAt: syncedAt,
         providerSyncedAt: pulledFresh ? syncedAt : null,
+        availabilityKey: pulledFresh ? answerKey : null,
       },
       update: {
         title: series.title,
@@ -1498,9 +1572,23 @@ async function syncSonarr(
         lastSyncedAt: syncedAt,
         // Advance the provider timestamp only when we pulled fresh; leave it
         // untouched when skipping so the TTL keeps counting from the real pull.
-        ...(pulledFresh ? { providerSyncedAt: syncedAt } : {}),
+        ...(pulledFresh ? { providerSyncedAt: syncedAt, availabilityKey: answerKey } : {}),
       },
     });
+
+    // The rows below replace the stored ones, so each episode's answer history
+    // has to be read out first or every sync would start it over. Three narrow
+    // columns, for the reason sweepSonarr gives about `streamingInfo`.
+    const histories = new Map(
+      existing
+        ? (
+            await prisma.episode.findMany({
+              where: { mediaId: existing.id },
+              select: { arrEpisodeId: true, lastAnswer: true, answerChangedAt: true },
+            })
+          ).map((e) => [e.arrEpisodeId, e])
+        : []
+    );
 
     // Replace the episode snapshot atomically so a failure mid-loop can't
     // leave a series with a partial set of episodes.
@@ -1534,6 +1622,12 @@ async function syncSonarr(
         streamingUnknown: episodeUnknown,
         streamingInferred: !!assumedSources,
         streamingInfo: asJson(matched),
+        ...nextAnswerHistory(
+          histories.get(ep.id),
+          episodeUnknown || assumedSources ? null : onStreaming,
+          syncedAt,
+          settingsChanged
+        ),
       };
     });
 
@@ -1605,6 +1699,22 @@ async function syncSonarr(
 
 /* --------------------------- Scoped sync helpers -------------------------- */
 
+/**
+ * Which tag ids mean "leave this title alone" on one instance.
+ *
+ * Deliberately not caught. Carrying on without the list reads every `ss-skip`
+ * title as an ordinary one, and the sweep would then delete files it was
+ * explicitly told never to touch. A local *arr call, so it costs nothing against
+ * the streaming APIs.
+ */
+async function readSkipTagIds(client: { getTags(): Promise<ArrTag[]> }): Promise<Set<number>> {
+  try {
+    return resolveSkipTagIds(await client.getTags());
+  } catch (e) {
+    throw new Error(`Could not read tags: ${(e as Error).message}`);
+  }
+}
+
 /** Group targets into one scope per connection. */
 function scopeByConnection(targets: SyncTarget[], force: boolean): Map<number, SyncScope> {
   const byConnection = new Map<number, Set<number>>();
@@ -1633,9 +1743,9 @@ function arrIdFilter(scope: SyncScope) {
 async function fetchScoped<T>(
   arrIds: number[],
   fetchOne: (id: number) => Promise<T>,
-  conn: { name: string },
+  conn: { id: number; name: string },
   what: string,
-  errors: string[]
+  result: SyncResult
 ): Promise<T[]> {
   const out: T[] = [];
   for (const id of arrIds) {
@@ -1644,7 +1754,8 @@ async function fetchScoped<T>(
       if (item) out.push(item);
     } catch (e) {
       if (e instanceof ArrError && e.status === 404) continue;
-      errors.push(`[${conn.name}] ${what} ${id}: ${(e as Error).message}`);
+      result.errors.push(`[${conn.name}] ${what} ${id}: ${(e as Error).message}`);
+      result.unrefreshedTitles.push({ connectionId: conn.id, arrId: id });
     }
   }
   return out;

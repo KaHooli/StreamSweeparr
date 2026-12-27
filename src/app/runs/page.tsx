@@ -3,6 +3,7 @@
 import { useState } from "react";
 import useSWR from "swr";
 import { fetcher, postJson } from "@/lib/fetcher";
+import { formatBytes } from "@/lib/systemInfo";
 
 interface RunLog {
   id: number;
@@ -19,6 +20,8 @@ interface RunLog {
   cancelledDownloads: number;
   removedMovies: number;
   searchedItems: number;
+  reclaimedBytes: number;
+  held: boolean;
   error: string | null;
   log: { level: string; msg: string }[] | null;
 }
@@ -50,6 +53,24 @@ export default function RunsPage() {
   const [confirming, setConfirming] = useState<number | null>(null);
   const [aborting, setAborting] = useState<number | null>(null);
   const [abortError, setAbortError] = useState<{ id: number; text: string } | null>(null);
+
+  const [applying, setApplying] = useState(false);
+  const [applyError, setApplyError] = useState<string | null>(null);
+
+  /** Approve a held sweep: the same sweep again, with the limit off for one run. */
+  const applyAnyway = async () => {
+    setApplying(true);
+    setApplyError(null);
+    try {
+      await postJson("/api/sweep", { ignoreChangeLimit: true });
+      setConfirming(null);
+      await mutate();
+    } catch (e) {
+      setApplyError((e as Error).message);
+    } finally {
+      setApplying(false);
+    }
+  };
 
   const abort = async (id: number) => {
     setAborting(id);
@@ -86,9 +107,9 @@ export default function RunsPage() {
               <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
                 <span
                   className="type"
-                  style={{ color: STATUS_COLOUR[r.status], background: "var(--surface-2)" }}
+                  style={{ color: r.held ? "var(--warn)" : STATUS_COLOUR[r.status], background: "var(--surface-2)" }}
                 >
-                  {stopping ? "STOPPING" : r.status}
+                  {stopping ? "STOPPING" : r.held ? "HELD" : r.status}
                 </span>
                 <strong>Run #{r.id}</strong>
                 <span className="chip">{r.dryRun ? "dry-run" : "LIVE"}</span>
@@ -111,7 +132,7 @@ export default function RunsPage() {
                 </button>
               </div>
 
-              {confirming === r.id && (
+              {confirming === r.id && !r.held && (
                 <div className="banner warn" style={{ marginTop: 12 }}>
                   <div>
                     <strong>Abort run #{r.id}?</strong> It stops once it finishes the title it is
@@ -157,14 +178,62 @@ export default function RunsPage() {
                 <Metric label="Downloads cancelled" value={r.cancelledDownloads} />
                 <Metric label="Movies removed" value={r.removedMovies} />
                 <Metric label="Searched" value={r.searchedItems} />
+                <Metric
+                  label={r.dryRun ? "Would free" : "Space freed"}
+                  value={formatBytes(r.reclaimedBytes)}
+                />
               </div>
 
               {r.error && (
                 <div
-                  className={`banner ${r.status === "ABORTED" ? "warn" : "err"}`}
+                  className={`banner ${r.status === "ABORTED" || r.held ? "warn" : "err"}`}
                   style={{ marginTop: 12 }}
                 >
                   {r.error}
+                  {/* Only on the latest run: an older one describes a library
+                      that has been synced, and perhaps swept, since. */}
+                  {r.held && isAdmin && r.id === data.runs[0].id && (
+                    <div style={{ marginTop: 10 }}>
+                      {confirming === r.id ? (
+                        <>
+                          <div>
+                            Sweep without the limit, this once? It syncs again first, so anything
+                            that has changed since is included. Deleted files can&rsquo;t be
+                            brought back.
+                          </div>
+                          <div className="row" style={{ marginTop: 10 }}>
+                            <button
+                              className="btn sm danger"
+                              onClick={applyAnyway}
+                              disabled={applying}
+                              style={{ flex: "0 0 auto" }}
+                            >
+                              {applying ? <span className="spin" /> : null} Yes, apply it
+                            </button>
+                            <button
+                              className="btn sm ghost"
+                              onClick={() => setConfirming(null)}
+                              disabled={applying}
+                              style={{ flex: "0 0 auto" }}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <button
+                          className="btn sm danger"
+                          onClick={() => {
+                            setApplyError(null);
+                            setConfirming(r.id);
+                          }}
+                        >
+                          Apply anyway
+                        </button>
+                      )}
+                      {applyError && <div className="err-text">{applyError}</div>}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -187,7 +256,7 @@ export default function RunsPage() {
   );
 }
 
-function Metric({ label, value }: { label: string; value: number }) {
+function Metric({ label, value }: { label: string; value: number | string }) {
   return (
     <div className="stat" style={{ padding: 12 }}>
       <div className="label">{label}</div>

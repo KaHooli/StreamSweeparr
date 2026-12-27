@@ -26,7 +26,7 @@ import type { MediaType } from "@/generated/prisma/client";
 import { prisma, getSettings } from "./db";
 import { logger } from "./logger";
 import { runTargetedSweep, type SweepTarget } from "./sweep";
-import { RunAbortedError, RunLockError, hasLiveRun } from "./jobs";
+import { RunAbortedError, RunHeldError, RunLockError, hasLiveRun } from "./jobs";
 import { schedulerDisabledByEnv } from "./schedule";
 
 const log = logger("webhook");
@@ -263,6 +263,13 @@ async function settleClaim(claimedBy: string, ok: boolean, error?: Error): Promi
           `title(s) rather than re-queueing them. The next full sweep will cover them.`
       );
     }
+    return;
+  }
+  // Held by the change limit: it would be held again on every retry, so the
+  // decision belongs to whoever reads the Runs page, not to this queue.
+  if (error instanceof RunHeldError) {
+    await prisma.queuedSweep.deleteMany({ where: { claimedBy } });
+    log.warn("targeted sweep was held by the change limit; its titles were not re-queued.");
     return;
   }
   log.warn(`targeted sweep failed: ${error?.message ?? "unknown error"}`);

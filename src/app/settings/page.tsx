@@ -14,6 +14,7 @@ import { TmdbRegionsCard } from "@/components/settings/TmdbRegionsCard";
 import { TmdbProvidersCard } from "@/components/settings/TmdbProvidersCard";
 import { SeerrCard } from "@/components/settings/SeerrCard";
 import { ConnectionsCard } from "@/components/settings/ConnectionsCard";
+import { NotificationsCard } from "@/components/settings/NotificationsCard";
 import { OptionsCard } from "@/components/settings/OptionsCard";
 import { ScheduleCard } from "@/components/settings/ScheduleCard";
 import { WebhookCard } from "@/components/settings/WebhookCard";
@@ -177,6 +178,7 @@ export default function SettingsPage() {
               <OptionsCard settings={settings} onChange={refresh} />
               <ScheduleCard settings={settings} onChange={refresh} />
               <WebhookCard settings={settings} onChange={refresh} />
+              <NotificationsCard settings={settings} onChange={refresh} />
             </>
           )}
 

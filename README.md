@@ -67,6 +67,7 @@ just that one title is swept.
 [Run options](#-every-run-option-in-plain-english) ·
 [Seasons &amp; shows](#-seasons-and-shows-follow-their-episodes) ·
 [Scheduled sweeps](#-scheduled-sweeps) ·
+[Notifications](#-notifications) ·
 [Sweep on add](#-sweeping-new-titles-as-theyre-added) ·
 [Skipping titles](#-keeping-titles-out-of-the-sweep) ·
 [Install as an app](#-install-it-as-an-app)
@@ -440,12 +441,23 @@ progress, so a big library never leaves you staring at a spinner. Only one run
 happens at a time; if a run dies unexpectedly its lock is reclaimed
 automatically.
 
-The **Runs** page keeps the full step-by-step log and the counts for every run
-you've ever done, dry-run or live. When a sweep acts on something because it's
+The **Runs** page keeps the full step-by-step log and the counts for your recent
+runs, dry-run or live, including how much **space** the deleted files took up
+(or, in a dry-run, would have). That is the size Sonarr and Radarr report: a file
+that is still hard-linked by your download client, or that goes to a recycle bin,
+doesn't free its space until the other copy goes too. When a sweep acts on something because it's
 on streaming, the log names the services it matched — `Unmonitor 65 episode(s)
 of "Veep" (on streaming; HBO Max).` — so a surprising decision can be traced to
 the service behind it. For a batch of episodes, that is every service any of
 them matched.
+
+### When a sweep can't see part of your library
+
+If Sonarr or Radarr can't be reached, or won't say which titles are tagged
+`ss-skip`, the sweep **leaves that instance alone** rather than acting on what it
+knew last time. Your other instances are swept as usual, and the run ends
+**FAILED** so you know it was partial. In the same way, if a title can't be
+unmonitored its file is kept: still monitored, it would only be downloaded again.
 
 ### Stopping a run
 
@@ -480,6 +492,10 @@ runs on the same page.
 - **Movies on streaming** — a **Monitored / Unmonitored** badge per film.
 - **Provider logos** under each card link to that title on that service — a
   direct deep link where one exists, otherwise the service's own search for it.
+- **Never sweep** under each card (administrators only) tags the title
+  [`ss-skip`](#-keeping-titles-out-of-the-sweep) for you. Titles tagged that way
+  are listed under **Never swept** at the bottom of the page, where **Sweep
+  again** takes the tag off.
 - **Search** narrows both grids as you type — by title, year, or streaming
   service, so "netflix 2019" is a valid thing to ask for. Press <kbd>/</kbd> to
   jump to the box from anywhere on the page, <kbd>Esc</kbd> to clear it. It
@@ -535,6 +551,9 @@ All of these live under **Settings → Run options**.
 | **Re-check newly aired episodes** | ✅ on | Watchmode usually takes a few days to list a new episode's services. While it hasn't, look the show up again once a day instead of waiting out the [cache window](#-keeping-api-usage-low). Costs a few credits per new episode. See below. |
 | **Assume newly aired episodes are on streaming** | ✅ on | Until Watchmode lists them, treat a new episode as being on the same services as the one before it — and, once a season's older episodes are all on your services, every remaining episode of that season, unaired ones included — so they're unmonitored instead of grabbed. The file and download options apply to them as to any other episode on streaming. See below. |
 | **Search monitored items at end of run** | ✅ on | Trigger a Sonarr/Radarr search once the sweep finishes, for everything still monitored that is **missing its file**. See below. |
+| **Change limit** | No limit | Stop a LIVE sweep, before it changes anything, if it would make more than this many changes. See below. |
+| **Grace period** | Act immediately | Wait this many days after a title joins or leaves your services before acting on it. See below. |
+| **Keep run logs for** | 90 days | Older runs are deleted after each sync or sweep. The 20 the Runs page lists are always kept. |
 | **Scheduled sweeps** | ❌ off | Run the sweep on a timer — see [below](#-scheduled-sweeps). |
 
 Every destructive option above is **LIVE-mode only**. In a dry-run they just
@@ -545,6 +564,53 @@ print `Would delete …` / `Would remove …`.
 > because LIVE mode is off. Before you flip the master switch, decide whether
 > you actually want files deleted, or just unmonitored. A dry-run tells you
 > exactly which files are in scope.
+
+<details>
+<summary><b>"Change limit" — a safety stop for LIVE sweeps</b></summary>
+
+A wrong setting or a bad day at a provider can make a whole library look as if it
+joined or left streaming at once. With a limit set, a LIVE sweep works out
+everything it would do first, and if that is **more** than the limit it changes
+nothing at all. The run shows as **HELD** on the **Runs** page, with the full list
+in its log.
+
+What counts: files deleted, movies removed from Radarr, downloads cancelled, and
+titles re-monitored (each of those is a download about to start). Unmonitoring
+doesn't count — it is easily put back.
+
+If the list looks right, press **Apply anyway** on that run
+(administrators only; it asks you to confirm). It syncs and sweeps
+again without the limit, that once, so anything that has changed since is
+included. Otherwise the next sweep checks again, and is held again if nothing has
+changed. New titles held on their way in from a webhook are not retried; a later
+full sweep covers them.
+
+It's off by default because the first LIVE sweep of an existing library is
+usually, and rightly, a big one.
+
+</details>
+
+<details>
+<summary><b>"Grace period" — riding out short licensing gaps</b></summary>
+
+Titles sometimes drop off a service for a day or two and come back. Without a
+grace period that is a delete, a download and another delete. With one, a title
+whose answer has **changed** is left completely alone — monitoring, files and
+downloads — until the new answer has stood for that long.
+
+It doesn't slow down anything that isn't a change:
+
+- a **newly added** title is swept straight away, whichever way it is answered;
+- so is one whose answer changed because **you** changed your countries, services
+  or source types;
+- episodes **assumed** to be on streaming are unaffected, since that option
+  exists to act early.
+
+With that option off, a new episode Watchmode first lists as "not on your
+services" and then adds does wait, because to the app that is a change. The wait
+is counted from the sync that noticed.
+
+</details>
 
 <details>
 <summary><b>"Cancel downloads in progress" — read before enabling</b></summary>
@@ -586,6 +652,8 @@ What it does **not** do, deliberately:
   episodes, and cancelling it takes all of them. So a shared download is only
   cancelled when **every** episode riding on it is in scope; a pack where nine
   episodes are unwanted and the tenth is still monitored is left to finish.
+- **It doesn't break up a double episode either.** The same goes for files: one
+  file covering two episodes is only deleted when neither of them is wanted.
 - **It doesn't interrupt an import.** A download that has finished and is being
   imported is left alone — it's a file at that point, and the ordinary file
   deletion rules pick it up on the next run.
@@ -832,6 +900,28 @@ Things worth knowing:
 
 ---
 
+## 🔔 Notifications
+
+**Settings → Run options → Notifications** sends a message when a run needs
+attention, so a scheduled sweep that fails at 3am doesn't go unnoticed.
+
+| Send to | URL |
+|---|---|
+| **Discord** | A channel's webhook URL (*Channel settings → Integrations → Webhooks*) |
+| **ntfy** | Your topic, e.g. `https://ntfy.sh/my-topic` |
+| **Webhook (JSON)** | Anything that accepts a `POST` with `{ event, title, message, run }` |
+
+There are two switches, both on once a URL is saved: **When a run fails** (which
+includes one stopped by the change limit) and **When a sweep deletes something**.
+Dry-runs only ever tell you about failures, and a run you abort says nothing.
+
+**Send a test** checks the saved URL. The URL is encrypted in the database and
+never shown again, because anyone who has it can post to your channel. A service
+on your own network needs `SSRF_ALLOW_PRIVATE=true`, just like Sonarr and Radarr.
+A message that can't be delivered is written to the container log and not retried.
+
+---
+
 ## 🪝 Sweeping new titles as they&rsquo;re added
 
 A scheduled sweep runs on the clock. This runs on the *event*: the moment you
@@ -914,8 +1004,9 @@ Each one shows up on the **Runs** page like any other, opening with
 
 ## 🏷 Keeping titles out of the sweep
 
-Tag a series in Sonarr or a movie in Radarr with **`ss-skip`** (case doesn't
-matter) and StreamSweeparr leaves it completely alone:
+Press **Never sweep** under a title on the dashboard, or tag it **`ss-skip`** in
+Sonarr or Radarr yourself (case doesn't matter; the button does the same thing),
+and StreamSweeparr leaves it completely alone:
 
 - its streaming availability is **never looked up** — so it costs you no API quota
 - its monitored state is **never changed**
@@ -924,7 +1015,8 @@ matter) and StreamSweeparr leaves it completely alone:
 
 Tagged titles don't appear in the "on streaming" lists either, because the app
 deliberately has no availability data for them. Remove the tag and the next sync
-picks the title straight back up. The run log reports how many titles were
+picks the title straight back up. (The dashboard button is refused while a sync or
+sweep is running, since that run may already have the title in hand.) The run log reports how many titles were
 ignored this way.
 
 This is the right tool for the film you rewatch every Christmas, the show your
@@ -1553,8 +1645,10 @@ title is missing from the CSV. You can check status and force a refresh under
 (`{ "force": true }` to bypass the window and ETag). `TITLE_MAP_SCHEDULER=off`
 disables the timer on an instance.
 
-To force a full re-pull of availability — e.g. after changing your selected
-countries or services — clear `watchmodeChangesCursor` and `providerSyncedAt`.
+Changing your countries, services or source types needs nothing cleared: the next
+sync notices, and looks up again each title whose cached answer was for the old
+selection. That is one lookup per title, so on a free Watchmode key a big library
+will feel it.
 
 </details>
 
@@ -1608,6 +1702,8 @@ that does not carry a session.
 | **Scheduled sweeps** — interval maths (pure) + the timer that claims a slot | `src/lib/{schedule,scheduler}.ts` |
 | **Webhook sweeps** — payload parsing + shared secret, the URLs the UI hands out, the queue and its worker | `src/lib/{webhook,webhookUrl,sweepQueue}.ts`, `src/app/api/webhook/[arr]/route.ts` |
 | Background run lock + live progress | `src/lib/jobs.ts` |
+| Change limit, grace period and log retention rules (pure) | `src/lib/sweepLimits.ts` |
+| Notifications | `src/lib/notify.ts` |
 | Whether setup is complete, per media type | `src/lib/setupState.ts` |
 | SSRF-guarded fetch | `src/lib/safeFetch.ts` |
 | Credential encryption at rest | `src/lib/secrets.ts` |

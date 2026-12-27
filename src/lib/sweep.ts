@@ -34,7 +34,8 @@
  *
  * A run always syncs first so decisions are based on fresh data. When
  * `applyChanges` is false the run is a dry-run: it records what *would* happen
- * without mutating Sonarr/Radarr.
+ * without mutating Sonarr/Radarr. A connection the sync could not read is left
+ * out, and a LIVE run over `sweepChangeLimit` stops before changing anything.
  */
 
 import type { MediaType } from "@/generated/prisma/client";
@@ -50,11 +51,14 @@ import {
   startRun,
   RunAbortedError,
   RunContext,
+  RunHeldError,
+  emptyCounts,
   type CheckAbort,
   type LogLevel,
   type RunCounts,
 } from "./jobs";
 import { describeSchedule } from "./schedule";
+import { isSettling, limitedChanges } from "./sweepLimits";
 
 type Push = (level: LogLevel, msg: string) => void;
 
@@ -142,10 +146,16 @@ export interface SweepTarget {
  * Start a sweep in the background (behind the run lock). Returns the runId.
  * Throws RunLockError if another run is active.
  */
-export async function runSweep(trigger: SweepTrigger = "manual"): Promise<number> {
+export async function runSweep(
+  trigger: SweepTrigger = "manual",
+  /** `ignoreChangeLimit`: an admin has approved a sweep the limit held. */
+  opts: { ignoreChangeLimit?: boolean } = {}
+): Promise<number> {
   const settings = await getSettings();
   const dryRun = !settings.applyChanges;
-  return startRun("SWEEP", dryRun, (ctx) => sweepBody(ctx, dryRun, trigger));
+  return startRun("SWEEP", dryRun, (ctx) =>
+    sweepBody(ctx, dryRun, trigger, undefined, opts.ignoreChangeLimit)
+  );
 }
 
 /**
@@ -194,7 +204,8 @@ async function sweepBody(
   ctx: RunContext,
   dryRun: boolean,
   trigger: SweepTrigger,
-  targets?: SweepTarget[]
+  targets?: SweepTarget[],
+  ignoreChangeLimit = false
 ): Promise<void> {
   const settings = await getSettings();
   const push: Push = (level, msg) => ctx.push(level, msg);
@@ -233,21 +244,47 @@ async function sweepBody(
   );
   for (const e of sync.errors) push("warn", e);
 
+  // What sync could not refresh is not swept. Its rows are the last good sync's
+  // picture, and acting on that deletes files for a library that may have moved
+  // on since — then reports success, because every call it made went through.
+  const stale = new Set(sync.failedConnections.map((f) => f.id));
+  for (const f of sync.failedConnections) {
+    errors.record(`[${f.name}] not swept, because it could not be synced`, new Error(f.error));
+  }
+  for (const t of sync.unrefreshedTitles) {
+    const ids = scope?.get(t.connectionId);
+    if (!ids) continue;
+    scope!.set(t.connectionId, ids.filter((id) => id !== t.arrId));
+    const title = targets?.find(
+      (x) => x.connectionId === t.connectionId && x.arrId === t.arrId
+    )?.title;
+    errors.record(`"${title ?? t.arrId}" not swept`, new Error("it could not be synced"));
+  }
+
   const connections = settings.connections.filter(
-    (c) => c.enabled && (!scope || scope.has(c.id))
+    (c) => c.enabled && !stale.has(c.id) && (!scope || !!scope.get(c.id)?.length)
   );
 
-  for (const conn of connections) {
-    await checkAbort();
-    const arrIds = scope?.get(conn.id);
-    // A connection that falls over (unreachable instance, bad API key) must not
-    // take the other connections down with it.
-    await errors.attempt(`[${conn.name}] sweep`, () =>
-      conn.type === "RADARR"
-        ? sweepRadarr(conn, settings, dryRun, counts, push, errors, checkAbort, arrIds)
-        : sweepSonarr(conn, settings, dryRun, counts, push, errors, checkAbort, arrIds)
-    );
+  /** One pass over every connection, for real or as a preview. */
+  const sweepAll = async (pass: SweepPass) => {
+    for (const conn of connections) {
+      await checkAbort();
+      const arrIds = scope?.get(conn.id);
+      // A connection that falls over (unreachable instance, bad API key) must
+      // not take the other connections down with it.
+      await pass.errors.attempt(`[${conn.name}] sweep`, () =>
+        conn.type === "RADARR"
+          ? sweepRadarr(conn, settings, pass, checkAbort, arrIds)
+          : sweepSonarr(conn, settings, pass, checkAbort, arrIds)
+      );
+    }
+  };
+
+  if (!dryRun && !ignoreChangeLimit && settings.sweepChangeLimit > 0) {
+    await enforceChangeLimit(settings.sweepChangeLimit, sweepAll, push);
   }
+
+  await sweepAll({ dryRun, preview: false, counts, push, errors });
 
   // 5. Search the monitored items this sweep covered.
   if (settings.searchAtEnd) {
@@ -280,6 +317,61 @@ async function sweepBody(
   }
 
   push("info", "Sweep complete.");
+}
+
+/** How one pass over the library behaves, and where it reports to. */
+interface SweepPass {
+  /** Decide and report, change nothing. */
+  dryRun: boolean;
+  /**
+   * A dry pass made only to count changes. It leaves out the reads that cost a
+   * request per series and tell the change limit nothing.
+   */
+  preview: boolean;
+  counts: RunCounts;
+  push: Push;
+  errors: ErrorCollector;
+}
+
+/**
+ * Stop a LIVE sweep that would change more than the user allowed.
+ *
+ * The whole sweep is planned before any of it is applied, as a dry pass over the
+ * snapshot sync has just written. Counting while applying would stop at the
+ * limit instead of before it, having already deleted that many files.
+ *
+ * What the pass reported is thrown away unless the sweep is held, when it goes
+ * into the run log: that list is what the admin is being asked to approve. The
+ * run's counters stay at zero, because nothing happened.
+ */
+async function enforceChangeLimit(
+  limit: number,
+  sweepAll: (pass: SweepPass) => Promise<void>,
+  push: Push
+): Promise<void> {
+  const planned: Parameters<Push>[] = [];
+  const record: Push = (...line) => void planned.push(line);
+  const counts = emptyCounts();
+  await sweepAll({
+    dryRun: true,
+    preview: true,
+    counts,
+    push: record,
+    errors: new ErrorCollector(record),
+  });
+
+  const changes = limitedChanges(counts);
+  if (changes <= limit) return;
+
+  push("warn", "Stopped by the change limit. This is what the sweep would have done:");
+  for (const line of planned) push(...line);
+  throw new RunHeldError(
+    `This sweep would make ${changes} changes, over your limit of ${limit}: ` +
+      `${counts.deletedFiles} file(s) deleted, ${counts.removedMovies} movie(s) removed, ` +
+      `${counts.cancelledDownloads} download(s) cancelled, ` +
+      `${counts.remonitoredMovies + counts.remonitoredEps} title(s) re-monitored. ` +
+      `Nothing was changed. Check the log, then apply it from the Runs page or raise the limit.`
+  );
 }
 
 /** Drop the label a targeted sweep carries for the run log. */
@@ -395,6 +487,11 @@ export interface ItemPlan {
  * catching. So the cancellation is decided before `hasFile` gets a say, and an
  * item can be cancelled while its `deleteFile` is null.
  *
+ * A **settling** item — one whose availability changed within the user's grace
+ * period — is left entirely alone, purge included. A title that has just left
+ * streaming is still unmonitored at that point, so a purge would delete the file
+ * the sweep is about to want back.
+ *
  * An **assumed** episode (`Episode.streamingInferred`, see
  * `Settings.assumeNewEpisodesStream`) is planned exactly like a confirmed one,
  * which is why nothing here asks about it. That is a deliberate choice, made by
@@ -414,6 +511,8 @@ export function planItem(
     hasFile: boolean;
     /** Currently mid-download in the *arr queue. Absent means "not in it". */
     inQueue?: boolean;
+    /** Its answer changed too recently to act on (`streamingGraceDays`). */
+    settling?: boolean;
   },
   settings: {
     deleteFiles: boolean;
@@ -421,6 +520,8 @@ export function planItem(
     cancelQueuedDownloads?: boolean;
   }
 ): ItemPlan {
+  if (item.settling) return { monitor: "none", deleteFile: null, cancelDownload: null };
+
   let monitor: MonitorAction = "none";
   let monitoredAfter = item.monitored;
 
@@ -453,6 +554,28 @@ export function planItem(
     return { monitor, deleteFile: "unmonitored", cancelDownload };
   }
   return { monitor, deleteFile: null, cancelDownload };
+}
+
+/** One episode as the shared-file decision sees it. */
+export interface FileHolder {
+  episodeFileId: number | null;
+  /** Monitored once this sweep is applied, or waiting out a grace period. */
+  keep: boolean;
+}
+
+/**
+ * The files a sweep must leave alone because an episode still wants them. Pure.
+ *
+ * A double episode is one file that two episodes point at, and each is planned
+ * on its own. With one half on streaming and the other not, deleting for the
+ * first destroys the second, which is then searched for and downloaded again —
+ * on every sweep, if files are being purged. The same rule `planQueueRemovals`
+ * applies to a season pack: a shared thing goes only when nobody wants it.
+ */
+export function filesStillWanted(episodes: FileHolder[]): Set<number> {
+  const out = new Set<number>();
+  for (const e of episodes) if (e.keep && e.episodeFileId) out.add(e.episodeFileId);
+  return out;
 }
 
 /** One queue row as the removal decision sees it. */
@@ -784,6 +907,8 @@ interface PendingFileDelete {
   fileId: number;
   label: string;
   reason: DeleteReason;
+  /** Bytes the deletion frees, 0 when unknown. */
+  size: number;
 }
 
 /** Split a list into fixed-size chunks so request payloads stay reasonable. */
@@ -929,11 +1054,9 @@ async function sweepRadarr(
     removeMissingTmdbMovies: boolean;
     purgeUnmonitoredFiles: boolean;
     cancelQueuedDownloads: boolean;
+    streamingGraceDays: number;
   },
-  dryRun: boolean,
-  counts: RunCounts,
-  push: Push,
-  errors: ErrorCollector,
+  { dryRun, counts, push, errors }: SweepPass,
   checkAbort: CheckAbort,
   arrIds?: number[]
 ) {
@@ -961,8 +1084,10 @@ async function sweepRadarr(
   // library half-planned.
   const toUnmonitor: { rowId: number; arrId: number; title: string }[] = [];
   const toRemonitor: { rowId: number; arrId: number; title: string }[] = [];
-  const filesToDelete: PendingFileDelete[] = [];
-  const missingFileId: string[] = [];
+  const filesToDelete: (PendingFileDelete & { arrId: number })[] = [];
+  const missingFileId: { rowId: number; arrId: number; title: string; size: number }[] = [];
+  const now = new Date();
+  let settling = 0;
   /** Radarr ids whose in-progress download this sweep is cancelling, and why. */
   const cancelIds = new Map<number, CancelReason>();
 
@@ -992,7 +1117,9 @@ async function sweepRadarr(
       continue;
     }
 
-    const plan = planItem({ ...m, inQueue: queued.has(m.arrId) }, settings);
+    const waiting = isSettling(m.answerChangedAt, settings.streamingGraceDays, now);
+    if (waiting) settling++;
+    const plan = planItem({ ...m, inQueue: queued.has(m.arrId), settling: waiting }, settings);
     const entry = { rowId: m.id, arrId: m.arrId, title: m.title };
 
     // Outside the monitoring branches: with `purgeUnmonitoredFiles` on, a title
@@ -1022,41 +1149,52 @@ async function sweepRadarr(
         `[${conn.name}] ${dryRun ? "Would delete" : "Delete"} file for "${m.title}" ` +
           `(${describeReason(plan.deleteFile, [m.streamingInfo])}).`
       );
+      const size = m.sizeOnDisk ?? 0;
       if (dryRun) {
         counts.deletedFiles++;
+        counts.reclaimedBytes += size;
       } else if (m.movieFileId) {
         filesToDelete.push({
           rowId: m.id,
+          arrId: m.arrId,
+          size,
           fileId: m.movieFileId,
           label: m.title,
           reason: plan.deleteFile,
         });
       } else {
         // Rows synced before movieFileId existed, or a movie whose file Radarr
-        // did not report. Resolved individually below.
-        missingFileId.push(m.title);
-        await errors.attempt(`[${conn.name}] delete file for "${m.title}"`, async () => {
-          const movie = await client.getMovie(m.arrId);
-          const fileId = movie?.movieFile?.id;
-          if (!fileId) {
-            push("warn", `[${conn.name}] No file id found for "${m.title}"; skipped delete.`);
-            return;
-          }
-          await client.deleteMovieFile(fileId);
-          await prisma.mediaItem.update({
-            where: { id: m.id },
-            data: { hasFile: false, movieFileId: null },
-          });
-          counts.deletedFiles++;
-        });
+        // did not report. Resolved individually, once the unmonitor has landed.
+        missingFileId.push({ ...entry, size });
       }
     }
   }
 
+  logSettling(conn, settling, "movie", push);
+
   // Unmonitor first, then cancel — see `cancelDownloads` for why the order is
   // load-bearing. The cancellation runs in a dry-run too, where it only reports.
+  //
+  // A movie Radarr refused to unmonitor keeps its file and its download. Still
+  // monitored, it would be fetched again the moment either disappeared.
+  let stillMonitored = new Set<number>();
   if (!dryRun) {
-    await applyRadarrMonitoring(client, conn, toUnmonitor, false, errors, checkAbort);
+    stillMonitored = await applyRadarrMonitoring(
+      client,
+      conn,
+      toUnmonitor,
+      false,
+      errors,
+      checkAbort
+    );
+    for (const id of stillMonitored) cancelIds.delete(id);
+    if (stillMonitored.size) {
+      push(
+        "warn",
+        `[${conn.name}] Left the files and downloads of ${stillMonitored.size} movie(s) alone, ` +
+          `because they could not be unmonitored.`
+      );
+    }
   }
   await cancelDownloads(
     client,
@@ -1076,28 +1214,64 @@ async function sweepRadarr(
 
   await applyRadarrMonitoring(client, conn, toRemonitor, true, errors, checkAbort);
 
-  for (const batch of chunk(filesToDelete, BATCH)) {
+  const deletable = filesToDelete.filter((f) => !stillMonitored.has(f.arrId));
+  for (const batch of chunk(deletable, BATCH)) {
     await checkAbort();
     await errors.attempt(`[${conn.name}] delete ${batch.length} movie file(s)`, async () => {
       await client.deleteMovieFiles(batch.map((f) => f.fileId));
       await prisma.mediaItem.updateMany({
         where: { id: { in: batch.map((f) => f.rowId) } },
-        data: { hasFile: false, movieFileId: null },
+        data: { hasFile: false, movieFileId: null, sizeOnDisk: null },
       });
       counts.deletedFiles += batch.length;
+      counts.reclaimedBytes += batch.reduce((n, f) => n + f.size, 0);
     });
   }
 
-  if (missingFileId.length) {
+  const unresolved = missingFileId.filter((m) => !stillMonitored.has(m.arrId));
+  for (const m of unresolved) {
+    await checkAbort();
+    await errors.attempt(`[${conn.name}] delete file for "${m.title}"`, async () => {
+      const movie = await client.getMovie(m.arrId);
+      const fileId = movie?.movieFile?.id;
+      if (!fileId) {
+        push("warn", `[${conn.name}] No file id found for "${m.title}"; skipped delete.`);
+        return;
+      }
+      await client.deleteMovieFile(fileId);
+      await prisma.mediaItem.update({
+        where: { id: m.rowId },
+        data: { hasFile: false, movieFileId: null, sizeOnDisk: null },
+      });
+      counts.deletedFiles++;
+      counts.reclaimedBytes += movie.movieFile?.size ?? m.size;
+    });
+  }
+
+  if (unresolved.length) {
     push(
       "info",
-      `[${conn.name}] ${missingFileId.length} movie(s) had no cached file id and were ` +
+      `[${conn.name}] ${unresolved.length} movie(s) had no cached file id and were ` +
         `resolved individually; the next sync records them.`
     );
   }
 }
 
-/** Apply one monitoring state to a set of movies, in batches. */
+/** Say what a grace period is holding back, so a quiet sweep explains itself. */
+function logSettling(conn: { name: string }, count: number, what: string, push: Push) {
+  if (!count) return;
+  push(
+    "info",
+    `[${conn.name}] ${count} ${what}(s) changed availability recently and are being left alone ` +
+      `until the grace period is over.`
+  );
+}
+
+/**
+ * Apply one monitoring state to a set of movies, in batches. Returns the Radarr
+ * ids it could *not* change, since what follows an unmonitor depends on it
+ * having happened.
+ */
 async function applyRadarrMonitoring(
   client: RadarrClient,
   conn: { name: string },
@@ -1105,14 +1279,15 @@ async function applyRadarrMonitoring(
   monitored: boolean,
   errors: ErrorCollector,
   checkAbort: CheckAbort
-) {
+): Promise<Set<number>> {
+  const failed = new Set<number>();
   const verb = monitored ? "re-monitor" : "unmonitor";
   for (const batch of chunk(items, BATCH)) {
     // Between batches, never inside one: a batch is a single Radarr call plus
     // the snapshot write that records it, and stopping between those two would
     // leave the database describing a library it no longer matches.
     await checkAbort();
-    await errors.attempt(`[${conn.name}] ${verb} ${batch.length} movie(s)`, async () => {
+    const done = await errors.attempt(`[${conn.name}] ${verb} ${batch.length} movie(s)`, async () => {
       await client.setMoviesMonitored(
         batch.map((m) => m.arrId),
         monitored
@@ -1121,8 +1296,11 @@ async function applyRadarrMonitoring(
         where: { id: { in: batch.map((m) => m.rowId) } },
         data: { monitored },
       });
+      return true;
     });
+    if (!done) for (const m of batch) failed.add(m.arrId);
   }
+  return failed;
 }
 
 async function sweepSonarr(
@@ -1131,11 +1309,9 @@ async function sweepSonarr(
     deleteFiles: boolean;
     purgeUnmonitoredFiles: boolean;
     cancelQueuedDownloads: boolean;
+    streamingGraceDays: number;
   },
-  dryRun: boolean,
-  counts: RunCounts,
-  push: Push,
-  errors: ErrorCollector,
+  { dryRun, preview, counts, push, errors }: SweepPass,
   checkAbort: CheckAbort,
   arrIds?: number[]
 ) {
@@ -1166,6 +1342,7 @@ async function sweepSonarr(
           onStreaming: true,
           streamingUnknown: true,
           streamingInferred: true,
+          answerChangedAt: true,
         },
       },
     },
@@ -1201,6 +1378,7 @@ async function sweepSonarr(
   const queueCandidates = toQueueCandidates(queue, (q) => q.episodeId);
 
   const now = new Date();
+  let settling = 0;
 
   for (const s of series) {
     // One series is one unit of work: it is planned, applied and has its season
@@ -1212,17 +1390,33 @@ async function sweepSonarr(
     let assumedUnmonitors = 0;
     const toRemonitor: number[] = [];
     /** One entry per episode, so episodes sharing a file repeat its id. */
-    const filesToDelete: (Omit<PendingFileDelete, "rowId"> & { arrEpisodeId: number })[] = [];
+    let filesToDelete: (Omit<PendingFileDelete, "rowId" | "size"> & { arrEpisodeId: number })[] =
+      [];
+    /** Every episode with a file, for `filesStillWanted`. */
+    const holders: (FileHolder & { arrEpisodeId: number })[] = [];
     const seasonEpisodes: SeasonEpisode[] = [];
     /** Sonarr episode ids whose download this sweep is cancelling, and why. */
     const cancelIds = new Map<number, CancelReason>();
     const labels = new Map<number, string>();
 
     for (const ep of s.episodes) {
+      // An assumption is exempt: it exists to act before Watchmode has answered,
+      // and waiting for its answer to settle would be waiting for nothing.
+      const waiting =
+        !ep.streamingInferred &&
+        isSettling(ep.answerChangedAt, settings.streamingGraceDays, now);
+      if (waiting) settling++;
       const plan = planItem(
-        { ...ep, inQueue: queuedEpisodes.has(ep.arrEpisodeId) },
+        { ...ep, inQueue: queuedEpisodes.has(ep.arrEpisodeId), settling: waiting },
         settings
       );
+      const monitoredAfter =
+        plan.monitor === "none" ? ep.monitored : plan.monitor === "remonitor";
+      holders.push({
+        arrEpisodeId: ep.arrEpisodeId,
+        episodeFileId: ep.episodeFileId,
+        keep: monitoredAfter || waiting,
+      });
 
       if (plan.monitor === "unmonitor") {
         toUnmonitor.push(ep.arrEpisodeId);
@@ -1243,8 +1437,7 @@ async function sweepSonarr(
         // The state this sweep is steering the episode towards, not the one it
         // is in — the season question is "what will this season look like when
         // the sweep is done", and in a dry-run that is the whole answer.
-        monitored:
-          plan.monitor === "none" ? ep.monitored : plan.monitor === "remonitor",
+        monitored: monitoredAfter,
         streamingUnknown: ep.streamingUnknown,
         airDateUtc: ep.airDateUtc,
       });
@@ -1285,13 +1478,27 @@ async function sweepSonarr(
       );
       counts.unmonitoredEps += toUnmonitor.length;
       if (!dryRun) {
-        await errors.attempt(`[${conn.name}] unmonitor episodes of "${s.title}"`, async () => {
+        const done = await errors.attempt(`[${conn.name}] unmonitor episodes of "${s.title}"`, async () => {
           await client.setEpisodeMonitored(toUnmonitor, false);
           await prisma.episode.updateMany({
             where: { mediaId: s.id, arrEpisodeId: { in: toUnmonitor } },
             data: { monitored: false },
           });
+          return true;
         });
+        if (!done) {
+          // Still monitored, so everything that assumed otherwise is off: a file
+          // or download removed now would only be fetched again.
+          const failed = new Set(toUnmonitor);
+          for (const id of failed) cancelIds.delete(id);
+          for (const h of holders) if (failed.has(h.arrEpisodeId)) h.keep = true;
+          for (const e of seasonEpisodes) if (failed.has(e.arrEpisodeId)) e.monitored = true;
+          push(
+            "warn",
+            `[${conn.name}] Left the files and downloads of ${failed.size} episode(s) of ` +
+              `"${s.title}" alone, because they could not be unmonitored.`
+          );
+        }
       }
     }
 
@@ -1313,6 +1520,16 @@ async function sweepSonarr(
       checkAbort
     );
 
+    const wanted = filesStillWanted(holders);
+    const kept = filesToDelete.filter((f) => wanted.has(f.fileId));
+    filesToDelete = filesToDelete.filter((f) => !wanted.has(f.fileId));
+    for (const f of kept) {
+      push(
+        "info",
+        `[${conn.name}] Keeping the file for ${f.label}: an episode that is still wanted uses it.`
+      );
+    }
+
     for (const f of filesToDelete) {
       push(
         "action",
@@ -1327,8 +1544,12 @@ async function sweepSonarr(
     // files went. De-duplicated before chunking, or the two halves of a pair
     // could land in different batches and the second would name a deleted file.
     const fileIds = [...new Set(filesToDelete.map((f) => f.fileId))];
+    const sizes =
+      fileIds.length && !preview ? await episodeFileSizes(client, s.arrId) : new Map<number, number>();
+    const sizeOf = (ids: number[]) => ids.reduce((n, id) => n + (sizes.get(id) ?? 0), 0);
     if (dryRun) {
       counts.deletedFiles += fileIds.length;
+      counts.reclaimedBytes += sizeOf(fileIds);
     } else {
       for (const batch of chunk(fileIds, BATCH)) {
         await errors.attempt(
@@ -1343,6 +1564,7 @@ async function sweepSonarr(
               data: { hasFile: false, episodeFileId: null },
             });
             counts.deletedFiles += batch.length;
+            counts.reclaimedBytes += sizeOf(batch);
           }
         );
       }
@@ -1365,11 +1587,27 @@ async function sweepSonarr(
     // Last, so it sees the episode state this sweep just settled on. A series
     // with no episodes is skipped entirely rather than read: Sonarr has not
     // built its list yet, so every flag above it would be decided on nothing.
-    if (s.episodes.length) {
+    if (s.episodes.length && !preview) {
       await errors.attempt(`[${conn.name}] update seasons of "${s.title}"`, () =>
         reconcileSeasons(client, conn, s, planSeasons(seasonEpisodes, now), dryRun, push)
       );
     }
+  }
+  logSettling(conn, settling, "episode", push);
+}
+
+/**
+ * Size of each file of one series, by file id.
+ *
+ * One local Sonarr call, and only for a series losing files. A failure costs the
+ * run nothing but the figure, so it is not recorded as an error.
+ */
+async function episodeFileSizes(client: SonarrClient, arrId: number): Promise<Map<number, number>> {
+  try {
+    const files = await client.getEpisodeFiles(arrId);
+    return new Map((files ?? []).map((f) => [f.id, f.size ?? 0]));
+  } catch {
+    return new Map();
   }
 }
 

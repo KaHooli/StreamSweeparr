@@ -59,6 +59,10 @@ export async function makeMediaItem(
     watchmodeId: number | null;
     providerSyncedAt: Date | null;
     lastSyncedAt: Date;
+    sizeOnDisk: number;
+    availabilityKey: string;
+    lastAnswer: boolean;
+    answerChangedAt: Date;
   }> = {}
 ) {
   return prisma.mediaItem.create({
@@ -79,6 +83,10 @@ export async function makeMediaItem(
       ...(over.watchmodeId !== undefined ? { watchmodeId: over.watchmodeId } : {}),
       ...(over.providerSyncedAt !== undefined ? { providerSyncedAt: over.providerSyncedAt } : {}),
       ...(over.lastSyncedAt !== undefined ? { lastSyncedAt: over.lastSyncedAt } : {}),
+      sizeOnDisk: over.sizeOnDisk,
+      availabilityKey: over.availabilityKey,
+      lastAnswer: over.lastAnswer,
+      answerChangedAt: over.answerChangedAt,
     },
   });
 }
@@ -97,6 +105,7 @@ export async function makeEpisode(
     streamingUnknown: boolean;
     streamingInfo: Prisma.InputJsonValue;
     streamingInferred: boolean;
+    answerChangedAt: Date;
   }> = {}
 ) {
   return prisma.episode.create({
@@ -115,6 +124,7 @@ export async function makeEpisode(
       streamingUnknown: over.streamingUnknown ?? false,
       ...(over.streamingInfo !== undefined ? { streamingInfo: over.streamingInfo } : {}),
       streamingInferred: over.streamingInferred ?? false,
+      answerChangedAt: over.answerChangedAt,
     },
   });
 }

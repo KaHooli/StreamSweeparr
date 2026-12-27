@@ -28,6 +28,15 @@ import {
   nextRunAfterChange,
   schedulerDisabledByEnv,
 } from "@/lib/schedule";
+import { NOTIFY_KINDS, type NotifyKind } from "@/lib/notifyKinds";
+import {
+  CHANGE_LIMIT_CHOICES,
+  GRACE_DAY_CHOICES,
+  RETENTION_DAY_CHOICES,
+  MAX_CHANGE_LIMIT,
+  MAX_GRACE_DAYS,
+  MAX_RETENTION_DAYS,
+} from "@/lib/sweepLimits";
 import { generateWebhookToken } from "@/lib/webhook";
 import { settleMs } from "@/lib/sweepQueue";
 
@@ -79,6 +88,16 @@ const settingsSchema = z.object({
   cancelQueuedDownloads: z.boolean().optional(),
   recheckNewEpisodes: z.boolean().optional(),
   assumeNewEpisodesStream: z.boolean().optional(),
+  sweepChangeLimit: z.number().int().min(0).max(MAX_CHANGE_LIMIT).optional(),
+  streamingGraceDays: z.number().int().min(0).max(MAX_GRACE_DAYS).optional(),
+  runLogRetentionDays: z.number().int().min(0).max(MAX_RETENTION_DAYS).optional(),
+  // Notifications. As with the API keys, an empty URL leaves the stored one
+  // alone, so clearing it is its own explicit request.
+  notifyKind: z.enum(NOTIFY_KINDS).optional(),
+  notifyUrl: urlOrEmpty,
+  clearNotifyUrl: z.boolean().optional(),
+  notifyOnFailure: z.boolean().optional(),
+  notifyOnDelete: z.boolean().optional(),
   searchAtEnd: z.boolean().optional(),
   removeMissingTmdbMovies: z.boolean().optional(),
   applyChanges: z.boolean().optional(),
@@ -147,6 +166,16 @@ function serialize(
     cancelQueuedDownloads: s.cancelQueuedDownloads,
     recheckNewEpisodes: s.recheckNewEpisodes,
     assumeNewEpisodesStream: s.assumeNewEpisodesStream,
+    sweepChangeLimit: s.sweepChangeLimit,
+    sweepChangeLimitChoices: [...CHANGE_LIMIT_CHOICES],
+    streamingGraceDays: s.streamingGraceDays,
+    streamingGraceDayChoices: [...GRACE_DAY_CHOICES],
+    runLogRetentionDays: s.runLogRetentionDays,
+    runLogRetentionDayChoices: [...RETENTION_DAY_CHOICES],
+    notifyKind: s.notifyKind as NotifyKind,
+    notifyUrlSet: !!s.notifyUrl,
+    notifyOnFailure: s.notifyOnFailure,
+    notifyOnDelete: s.notifyOnDelete,
     searchAtEnd: s.searchAtEnd,
     removeMissingTmdbMovies: s.removeMissingTmdbMovies,
     applyChanges: s.applyChanges,
@@ -253,6 +282,14 @@ export const PATCH = withGuard(requireAdmin, async (_session, req: NextRequest) 
   if (p.recheckNewEpisodes !== undefined) data.recheckNewEpisodes = p.recheckNewEpisodes;
   if (p.assumeNewEpisodesStream !== undefined)
     data.assumeNewEpisodesStream = p.assumeNewEpisodesStream;
+  if (p.sweepChangeLimit !== undefined) data.sweepChangeLimit = p.sweepChangeLimit;
+  if (p.streamingGraceDays !== undefined) data.streamingGraceDays = p.streamingGraceDays;
+  if (p.runLogRetentionDays !== undefined) data.runLogRetentionDays = p.runLogRetentionDays;
+  if (p.notifyKind !== undefined) data.notifyKind = p.notifyKind;
+  if (p.notifyUrl) data.notifyUrl = p.notifyUrl;
+  if (p.clearNotifyUrl) data.notifyUrl = null;
+  if (p.notifyOnFailure !== undefined) data.notifyOnFailure = p.notifyOnFailure;
+  if (p.notifyOnDelete !== undefined) data.notifyOnDelete = p.notifyOnDelete;
   if (p.searchAtEnd !== undefined) data.searchAtEnd = p.searchAtEnd;
   if (p.removeMissingTmdbMovies !== undefined)
     data.removeMissingTmdbMovies = p.removeMissingTmdbMovies;

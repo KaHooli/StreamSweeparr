@@ -18,6 +18,7 @@ interface RunRow {
   dryRun?: boolean;
   abortRequestedAt?: string | null;
   error?: string | null;
+  held?: boolean;
 }
 
 const run = (over: RunRow) => ({
@@ -32,6 +33,8 @@ const run = (over: RunRow) => ({
   deletedFiles: 0,
   removedMovies: 0,
   searchedItems: 0,
+  reclaimedBytes: 0,
+  held: false,
   error: null,
   log: null,
   ...over,
@@ -134,5 +137,30 @@ describe("Runs page — aborting a run", () => {
 
     expect(await screen.findByText("Run #12")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Abort run" })).toBeNull();
+  });
+});
+
+describe("Runs page — a sweep held by the change limit", () => {
+  const held = (id: number) => run({ id, status: "FAILED", held: true, error: "over your limit" });
+
+  it("asks before applying it, and posts one sweep", async () => {
+    serve([held(7)]);
+    renderPage();
+    fireEvent.click(await screen.findByText("Apply anyway"));
+    expect(posted).toEqual([]);
+    fireEvent.click(screen.getByText("Yes, apply it"));
+    await waitFor(() => expect(posted).toEqual(["/api/sweep"]));
+  });
+
+  it("offers it only to admins, and only for the latest run", async () => {
+    serve([run({ id: 8, status: "SUCCESS" }), held(7)]);
+    renderPage();
+    await screen.findByText("HELD");
+    expect(screen.queryByText("Apply anyway")).toBeNull();
+    cleanup();
+    serve([held(7)], "USER");
+    renderPage();
+    await screen.findByText("HELD");
+    expect(screen.queryByText("Apply anyway")).toBeNull();
   });
 });

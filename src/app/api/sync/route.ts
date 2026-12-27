@@ -21,6 +21,14 @@ export const POST = withGuard(requireAdmin, async () => {
           `${result.series} series (${result.onStreamingSeries} on streaming).`
       );
       for (const e of result.errors) ctx.push("warn", e);
+      if (result.failedConnections.length) {
+        // Everything reachable was synced, but calling the run a success would
+        // hide that part of the library is still the old picture.
+        throw new Error(
+          "Sync could not refresh: " +
+            result.failedConnections.map((f) => `${f.name} (${f.error})`).join("; ")
+        );
+      }
     });
     return NextResponse.json({ ok: true, runId });
   } catch (e) {

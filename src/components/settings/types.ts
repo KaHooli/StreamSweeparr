@@ -7,6 +7,8 @@
  * provider category codes into something a person can read.
  */
 
+import type { NotifyKind } from "@/lib/notifyKinds";
+
 export interface SettingsDto {
   /**
    * A stored credential exists but could not be decrypted — in practice,
@@ -52,6 +54,20 @@ export interface SettingsDto {
   recheckNewEpisodes: boolean;
   /** Assume a newly aired episode follows its predecessor's services until confirmed. */
   assumeNewEpisodesStream: boolean;
+  /** Most changes a LIVE sweep may make before it stops and asks. 0 = no limit. */
+  sweepChangeLimit: number;
+  sweepChangeLimitChoices: number[];
+  /** Days a changed availability answer must stand before it is acted on. */
+  streamingGraceDays: number;
+  streamingGraceDayChoices: number[];
+  /** Days a finished run's log is kept. 0 = forever. */
+  runLogRetentionDays: number;
+  runLogRetentionDayChoices: number[];
+  notifyKind: NotifyKind;
+  /** The URL itself never reaches the browser: it is the credential. */
+  notifyUrlSet: boolean;
+  notifyOnFailure: boolean;
+  notifyOnDelete: boolean;
   searchAtEnd: boolean;
   removeMissingTmdbMovies: boolean;
   applyChanges: boolean;
