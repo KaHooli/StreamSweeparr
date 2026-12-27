@@ -303,3 +303,30 @@ describe("PATCH /api/settings — streaming-link feed", () => {
     expect(regenerated).not.toBe(first);
   });
 });
+
+describe("notification settings", () => {
+  const patch = (body: unknown) =>
+    PATCH(new NextRequest("http://t/api/settings", { method: "PATCH", body: JSON.stringify(body) }));
+
+  it("encrypts the URL, never returns it, and clears it only when asked", async () => {
+    await signInAsAdmin();
+    const url = "https://discord.test/api/webhooks/secret-part";
+    const res = await patch({ notifyKind: "discord", notifyUrl: url });
+    const text = await res.text();
+    expect(JSON.parse(text).notifyUrlSet).toBe(true);
+    expect(text).not.toContain("secret-part");
+    const stored = await prisma.settings.findUniqueOrThrow({ where: { id: 1 } });
+    expect(isEncrypted(stored.notifyUrl)).toBe(true);
+
+    await patch({ notifyUrl: "" });
+    expect((await getSettings()).notifyUrl).toBe(url);
+    await patch({ clearNotifyUrl: true });
+    expect((await getSettings()).notifyUrl).toBeNull();
+  });
+
+  it("refuses limits outside their range", async () => {
+    await signInAsAdmin();
+    expect((await patch({ sweepChangeLimit: -1 })).status).toBe(400);
+    expect((await patch({ streamingGraceDays: 31 })).status).toBe(400);
+  });
+});

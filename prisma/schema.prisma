@@ -109,22 +109,47 @@ model Settings {
 
   // --- Newly aired episodes ---
   // Watchmode typically lists a new episode's streaming sources a few days
-  // after it airs, and the cache window can then hold the stale answer for up
-  // to a week more. Both switches below act only on an episode that aired in
-  // the last week and directly follows one Watchmode has confirmed on the
-  // user's services — a show that is "keeping pace" with broadcast.
+  // after it airs, and the cache window can then hold the stale answer for as
+  // long again. "Newly aired" means within the Watchmode cache window
+  // (watchmodeCacheDays; 7 days when caching is off) — see newEpisodeWindowMs()
+  // in lib/sync.ts.
   //
-  // Look such a series up again (at most daily) instead of serving it from the
-  // cache window. Costs Watchmode credits, bounded per episode — see
-  // newEpisodesAwaitingStreaming() in lib/sync.ts. On by default: it only
-  // shortens how long a stale answer is believed, it never invents one.
+  // Look a series up again (at most daily) instead of serving it from the
+  // cache window, while it has a newly aired episode Watchmode has not
+  // confirmed that directly follows one it has — a show "keeping pace" with
+  // broadcast. Costs Watchmode credits, bounded per episode — see
+  // newEpisodeRecheckDue(). On by default: it only shortens how long a stale
+  // answer is believed, it never invents one.
   recheckNewEpisodes      Boolean @default(true)
-  // Treat such an episode as on the same services as the one before it until
-  // Watchmode catches up. The sweep then handles it like any other episode on
-  // streaming — unmonitored, with its file and download following the usual
-  // file settings — and the assumption lapses once the episode is a week old,
-  // after which it is re-monitored and searched for if still unconfirmed.
+  // Treat episodes as on streaming until Watchmode catches up: a newly aired
+  // one that directly follows a confirmed one, and every episode — unaired
+  // ones included — of a season whose episodes older than the window are all
+  // confirmed (seasonEpisodesAssumedStreaming()). The sweep then handles them
+  // like any other episode on streaming — unmonitored, with file and download
+  // following the usual file settings. An assumption lapses once its episode is
+  // older than the window and still unconfirmed, after which it is
+  // re-monitored and searched for.
   assumeNewEpisodesStream Boolean @default(true)
+
+  // Most destructive or re-downloading changes a LIVE sweep may make before it
+  // stops and asks: file deletions, movie removals, cancelled downloads and
+  // re-monitors together. 0 = no limit, the default, because a first LIVE sweep
+  // of an existing library is legitimately large. See lib/sweepLimits.ts.
+  sweepChangeLimit        Int     @default(0)
+  // Days a *changed* availability answer must stand before a sweep acts on it,
+  // so a licensing gap of a day or two does not delete and re-download a title.
+  // 0 = act at once.
+  streamingGraceDays      Int     @default(0)
+  // Finished runs older than this are deleted, always keeping the ones the Runs
+  // page lists. 0 = keep everything.
+  runLogRetentionDays     Int     @default(90)
+
+  // Outbound notifications. The URL is encrypted at rest and never returned to
+  // the browser: a Discord webhook URL *is* the credential for that channel.
+  notifyKind              String  @default("discord") // "discord" | "ntfy" | "webhook"
+  notifyUrl               String?
+  notifyOnFailure         Boolean @default(true)
+  notifyOnDelete          Boolean @default(true)
 
   // --- Scheduled sweeps ---
   // Run a sweep automatically every `sweepIntervalHours` hours. Scheduled runs
@@ -361,6 +386,9 @@ model MediaItem {
   // their own). Captured during sync so a sweep can delete files in bulk
   // instead of re-fetching each movie just to learn its file id.
   movieFileId    Int?
+  // Bytes Radarr reports for the movie's file. A double rather than a BigInt:
+  // exact far past any real file, and it survives JSON.stringify.
+  sizeOnDisk     Float?
 
   // Aggregated streaming state.
   onStreaming    Boolean   @default(false)
@@ -386,6 +414,17 @@ model MediaItem {
   streamingEpisodes  Int   @default(0)
 
   lastSyncedAt   DateTime  @default(now())
+  // Movies only: the last definite provider answer, and when it last flipped.
+  // `onStreaming` cannot serve, because an unknown pass writes false over it.
+  // `answerChangedAt` is null when there is nothing to wait out: a first answer,
+  // or a flip the user caused by changing their services.
+  lastAnswer       Boolean?
+  answerChangedAt  DateTime?
+  // Fingerprint of the provider, regions, services and types the stored answer
+  // was matched against. A row whose key differs from the current one is not
+  // fresh whatever its age: it answers a question no longer being asked. Null
+  // on rows older than the column, which are trusted until they expire.
+  availabilityKey  String?
   // Last time this item's streaming availability was pulled from the provider
   // (Watchmode for TV). Used to skip the provider call when data is fresh and
   // the changes-feed says the title hasn't changed. Null = never pulled.
@@ -426,12 +465,17 @@ model Episode {
   episodeFileId Int?
   onStreaming   Boolean  @default(false)
   streamingUnknown Boolean @default(false)
+  // The last thing the provider actually said, kept through unknown and assumed
+  // passes, and when that answer last flipped. See `MediaItem.lastAnswer`.
+  lastAnswer       Boolean?
+  answerChangedAt  DateTime?
   // `onStreaming` here is an assumption, not a provider answer: the episode is
-  // newly aired and borrowed the previous episode's services while Watchmode
-  // catches up (Settings.assumeNewEpisodesStream). The sweep treats it like any
-  // other on-streaming episode — unmonitored, and its file and download handled
-  // by the usual file settings — but sync never treats it as confirmed: it is
-  // recomputed on every pass, so it lapses on its own a week after airing.
+  // newly aired (or not yet aired) and borrowed the services of a confirmed
+  // episode while Watchmode catches up (Settings.assumeNewEpisodesStream). The
+  // sweep treats it like any other on-streaming episode — unmonitored, and its
+  // file and download handled by the usual file settings — but sync never
+  // treats it as confirmed: it is recomputed on every pass, so it lapses on its
+  // own once the episode is older than the newly-aired window.
   streamingInferred Boolean @default(false)
   streamingInfo Json?
 
@@ -486,6 +530,8 @@ model RunLog {
   remonitoredEps     Int       @default(0)
   deletedFiles       Int       @default(0)
   removedMovies      Int       @default(0)
+  // Size of the files deleted (or, in a dry-run, that would be), in bytes.
+  reclaimedBytes     Float     @default(0)
   searchedItems      Int       @default(0)
   // Downloads cancelled, counted per download rather than per queue row: one
   // grab covering six episodes is one cancellation to the person reading this.
@@ -494,6 +540,10 @@ model RunLog {
   // Human-readable step log.
   log                Json?
   error              String?
+  // Stopped by `Settings.sweepChangeLimit` before changing anything. The status
+  // is FAILED, since the sweep did not do its job; this is what lets the Runs
+  // page offer to apply it anyway instead of reporting a fault.
+  held               Boolean   @default(false)
 
   @@index([status, heartbeatAt])
 }

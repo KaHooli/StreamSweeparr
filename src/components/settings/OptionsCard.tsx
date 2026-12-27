@@ -2,6 +2,7 @@
 
 import { sendJson } from "@/lib/fetcher";
 import type { CardProps, SettingsDto } from "./types";
+import { Choice } from "./Choice";
 import { Toggle } from "./Toggle";
 
 export function OptionsCard({ settings, onChange }: CardProps) {
@@ -43,13 +44,13 @@ export function OptionsCard({ settings, onChange }: CardProps) {
       />
       <Toggle
         title="Re-check newly aired episodes"
-        desc="Watchmode usually takes a few days to list a new episode's streaming services. While an episode that aired in the last week is still unlisted, and the episode before it is on your services, look the series up again once a day instead of waiting out the Watchmode cache window. Costs a few extra Watchmode credits per new episode."
+        desc="Watchmode usually takes a few days to list a new episode's streaming services. While an episode that aired within your Watchmode cache window is still unlisted, and the episode before it is on your services, look the series up again once a day instead of waiting out the cache window. Costs a few extra Watchmode credits per new episode."
         checked={settings.recheckNewEpisodes}
         onChange={(v) => set({ recheckNewEpisodes: v })}
       />
       <Toggle
         title="Assume newly aired episodes are on streaming"
-        desc="Until Watchmode lists it, treat an episode that aired in the last week as being on the same services as the episode before it, so it is unmonitored straight away instead of grabbed. It is then treated like any other episode on streaming, so the file and download options above apply to it too. The assumption lapses after a week if Watchmode still hasn't confirmed it, and the episode is re-monitored and searched for again."
+        desc="Until Watchmode lists them, treat as on streaming an episode that aired within your Watchmode cache window and follows one on your services, and every episode, aired or not, of a season whose older episodes are all on your services. They are unmonitored straight away instead of grabbed, and the file and download options above apply to them too. An assumption lapses once the episode is older than the cache window and Watchmode still hasn't confirmed it, and the episode is re-monitored and searched for again."
         checked={settings.assumeNewEpisodesStream}
         onChange={(v) => set({ assumeNewEpisodesStream: v })}
       />
@@ -72,6 +73,33 @@ export function OptionsCard({ settings, onChange }: CardProps) {
         desc="After sweeping, trigger a search for every monitored movie/episode that is missing its file. Episodes are grouped into season searches where a season is fully monitored, to keep the load off your indexers."
         checked={settings.searchAtEnd}
         onChange={(v) => set({ searchAtEnd: v })}
+      />
+      <Choice
+        id="sweep-change-limit"
+        title="Change limit"
+        desc="Stop a LIVE sweep before it changes anything if it would delete, remove, cancel or re-monitor more than this many items in total. You can review it and apply it from the Runs page. Protects against a wrong setting or bad provider data."
+        value={settings.sweepChangeLimit}
+        choices={settings.sweepChangeLimitChoices}
+        label={(n) => (n ? `${n} changes` : "No limit")}
+        onChange={(v) => set({ sweepChangeLimit: v })}
+      />
+      <Choice
+        id="streaming-grace-days"
+        title="Grace period"
+        desc="When a title joins or leaves your streaming services, wait this long before acting on it, so a short licensing gap doesn't delete and re-download it. Newly added titles are still swept straight away."
+        value={settings.streamingGraceDays}
+        choices={settings.streamingGraceDayChoices}
+        label={(n) => (n ? `${n} day${n === 1 ? "" : "s"}` : "Act immediately")}
+        onChange={(v) => set({ streamingGraceDays: v })}
+      />
+      <Choice
+        id="run-log-retention"
+        title="Keep run logs for"
+        desc="Older runs are deleted after each sync or sweep. The runs listed on the Runs page are always kept."
+        value={settings.runLogRetentionDays}
+        choices={settings.runLogRetentionDayChoices}
+        label={(n) => (n ? `${n} days` : "Forever")}
+        onChange={(v) => set({ runLogRetentionDays: v })}
       />
     </div>
   );

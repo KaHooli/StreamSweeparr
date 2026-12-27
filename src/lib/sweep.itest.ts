@@ -103,8 +103,16 @@ vi.mock("./arr", async (importActual) => ({
     updateSeries = record("sonarr", "updateSeries");
     getQueue = record("sonarr", "getQueue", () => arrQueue.get("sonarr") ?? []);
     removeFromQueue = record("sonarr", "removeFromQueue");
+    getEpisodeFiles = record("sonarr", "getEpisodeFiles", () => episodeFiles);
   },
 }));
+
+/** Sizes `getEpisodeFiles` reports. */
+let episodeFiles: { id: number; size: number }[] = [];
+
+/** What sync says it could not refresh. */
+let failedConnections: { id: number; name: string; error: string }[] = [];
+let unrefreshedTitles: { connectionId: number; arrId: number }[] = [];
 
 /** How the sweep asked sync to scope itself, for the targeted-sweep tests. */
 const syncOptions: unknown[] = [];
@@ -127,6 +135,8 @@ vi.mock("./sync", () => ({
     tvMissingLinks: 0,
     taggedSkipped: 0,
     tmdbMissingMovies: 0,
+    failedConnections,
+    unrefreshedTitles,
     errors: [],
   }),
 }));
@@ -152,6 +162,9 @@ beforeEach(async () => {
   held.clear();
   sonarrSeries.clear();
   arrQueue.clear();
+  episodeFiles = [];
+  failedConnections = [];
+  unrefreshedTitles = [];
 });
 afterAll(async () => {
   await prisma.$disconnect();
@@ -396,7 +409,7 @@ describe("cancelling downloads in progress", () => {
     // Caught by this run…
     await makeEpisode(show.id, {
       arrEpisodeId: 11, episodeNumber: 1, monitored: true, onStreaming: true, hasFile: false,
-      episodeFileId: null,
+      episodeFileId: null, streamingInfo: [{ name: "HBO Max" }],
     });
     // …and one already unmonitored, only in scope because purge is on.
     await makeEpisode(show.id, {
@@ -412,9 +425,10 @@ describe("cancelling downloads in progress", () => {
     expect(run.status).toBe("SUCCESS");
     expect(callsTo("removeFromQueue")[0].args).toEqual([[60, 61], true]);
     expect(run.cancelledDownloads).toBe(1);
-    // Both reasons apply to the one download, and the log says so.
+    // Both reasons apply to the one download, and the log says so — with the
+    // service attached to the one it explains.
     const log = (run.log as { msg: string }[]).map((l) => l.msg).join("\n");
-    expect(log).toContain("(on streaming, unmonitored)");
+    expect(log).toContain("(unmonitored, on streaming; HBO Max)");
   });
 
   it("splits a large cancellation into batches the download client can answer", async () => {
@@ -695,6 +709,55 @@ describe("sweepSonarr", () => {
     expect(eps.slice(0, 2).every((e) => !e.hasFile && e.episodeFileId === null)).toBe(true);
   });
 
+  it.each([true, false])(
+    "counts a file shared by several episodes once (applyChanges: %s)",
+    async (applyChanges) => {
+      // Sonarr fails the whole bulk delete when an id is repeated.
+      await makeSettings({ applyChanges, deleteFiles: true, searchAtEnd: false });
+      const conn = await makeConnection({ type: "SONARR" });
+      const show = await makeMediaItem(conn.id, { type: "TV", arrId: 1, title: "Show" });
+      const files = [901, 901, 902];
+      for (const [i, episodeFileId] of files.entries()) {
+        await makeEpisode(show.id, {
+          arrEpisodeId: 101 + i,
+          episodeNumber: 1 + i,
+          monitored: true,
+          onStreaming: true,
+          episodeFileId,
+        });
+      }
+
+      const run = await sweepAndWait();
+      expect(run.status).toBe("SUCCESS");
+      expect(run.deletedFiles).toBe(2);
+      expect(callsTo("deleteEpisodeFiles").map((c) => c.args)).toEqual(
+        applyChanges ? [[[901, 902]]] : []
+      );
+      expect(await prisma.episode.count({ where: { hasFile: true } })).toBe(applyChanges ? 0 : 3);
+    }
+  );
+
+  it("does not split a shared file across two batches", async () => {
+    await makeSettings({ applyChanges: true, deleteFiles: true, searchAtEnd: false });
+    const conn = await makeConnection({ type: "SONARR" });
+    const show = await makeMediaItem(conn.id, { type: "TV", arrId: 1, title: "Show" });
+    // 201 episodes over 200 files, the first and last sharing one.
+    for (let i = 0; i <= 200; i++) {
+      await makeEpisode(show.id, {
+        arrEpisodeId: 1000 + i,
+        episodeNumber: 1 + i,
+        monitored: true,
+        onStreaming: true,
+        episodeFileId: 5000 + (i % 200),
+      });
+    }
+
+    const run = await sweepAndWait();
+    expect(run.deletedFiles).toBe(200);
+    expect(callsTo("deleteEpisodeFiles")).toHaveLength(1);
+    expect(await prisma.episode.count({ where: { hasFile: true } })).toBe(0);
+  });
+
   it("never re-monitors an episode whose streaming status is unknown", async () => {
     await makeSettings({ applyChanges: true, searchAtEnd: false });
     const conn = await makeConnection({ type: "SONARR" });
@@ -794,6 +857,63 @@ describe("sweepSonarr — episodes assumed on streaming ahead of Watchmode", () 
     const run = await sweepAndWait();
     expect(run.unmonitoredEps).toBe(1);
     expect(callsTo("deleteEpisodeFiles")).toHaveLength(0);
+  });
+});
+
+describe("naming the matched services in the run log", () => {
+  const logOf = (run: { log: unknown }) => (run.log as { msg: string }[]).map((l) => l.msg);
+
+  it.each([true, false])("names them for movies and episodes (applyChanges: %s)", async (applyChanges) => {
+    await makeSettings({
+      applyChanges,
+      deleteFiles: true,
+      cancelQueuedDownloads: true,
+      searchAtEnd: false,
+    });
+    const radarr = await makeConnection({ type: "RADARR", name: "Films" });
+    await makeMediaItem(radarr.id, {
+      arrId: 1,
+      title: "Heat",
+      onStreaming: true,
+      streamingInfo: [{ name: "Netflix" }, { name: "Disney+" }],
+    });
+    arrQueue.set("radarr", [
+      { id: 50, movieId: 1, downloadId: "dl", trackedDownloadState: "downloading" },
+    ]);
+    const sonarr = await makeConnection({ type: "SONARR", name: "Shows" });
+    const show = await makeMediaItem(sonarr.id, { type: "TV", arrId: 1, title: "Veep" });
+    await makeEpisode(show.id, {
+      arrEpisodeId: 11,
+      episodeNumber: 1,
+      episodeFileId: 901,
+      onStreaming: true,
+      streamingInfo: [{ name: "HBO Max" }],
+    });
+    await makeEpisode(show.id, {
+      arrEpisodeId: 12,
+      episodeNumber: 2,
+      episodeFileId: 902,
+      onStreaming: true,
+      streamingInferred: true,
+      streamingInfo: [{ name: "HBO Max" }, { name: "Binge" }],
+    });
+
+    const log = logOf(await sweepAndWait());
+    const del = applyChanges ? "Delete" : "Would delete";
+    const cancel = applyChanges ? "Cancel" : "Would cancel";
+    expect(log).toEqual(
+      expect.arrayContaining([
+        '[Films] Unmonitor movie "Heat" (on streaming; Disney+, Netflix).',
+        `[Films] ${del} file for "Heat" (on streaming; Disney+, Netflix).`,
+        `[Films] ${cancel} the download of "Heat" and remove it from the download client ` +
+          "(on streaming; Disney+, Netflix).",
+        '[Shows] Unmonitor 2 episode(s) of "Veep" (on streaming; Binge, HBO Max; ' +
+          "1 newly aired, assumed until Watchmode lists them).",
+        // Each file names its own episode's services, not the show's.
+        `[Shows] ${del} file for Veep S1E1 (on streaming; HBO Max).`,
+        `[Shows] ${del} file for Veep S1E2 (on streaming; Binge, HBO Max).`,
+      ])
+    );
   });
 });
 
@@ -1423,15 +1543,19 @@ describe("error isolation", () => {
     await makeSettings({ applyChanges: true, deleteFiles: true, searchAtEnd: false });
     const conn = await makeConnection();
     await makeMediaItem(conn.id, { arrId: 1, monitored: true, onStreaming: true, movieFileId: 11 });
+    // Two instances, because a failed unmonitor rules out the delete behind it.
+    const tv = await makeConnection({ type: "SONARR" });
+    const show = await makeMediaItem(tv.id, { type: "TV", arrId: 1 });
+    await makeEpisode(show.id, { onStreaming: true });
     failing.add("radarr.setMoviesMonitored");
-    failing.add("radarr.deleteMovieFiles");
+    failing.add("sonarr.deleteEpisodeFiles");
 
     const run = await sweepAndWait();
     expect(run.status).toBe("FAILED");
     expect(run.error).toMatch(/2 error\(s\)/);
     const lines = (run.log as { level: string; msg: string }[]).map((l) => l.msg);
     expect(lines.some((m) => m.includes("setMoviesMonitored failed"))).toBe(true);
-    expect(lines.some((m) => m.includes("deleteMovieFiles failed"))).toBe(true);
+    expect(lines.some((m) => m.includes("deleteEpisodeFiles failed"))).toBe(true);
   });
 });
 
@@ -1683,5 +1807,219 @@ describe("aborting a sweep in flight", () => {
     // "stopped on purpose" apart from "this sweep is worth another go".
     expect(outcomes[0].ok).toBe(false);
     expect(outcomes[0].error?.name).toBe("RunAbortedError");
+  });
+});
+
+describe("never deleting what is still wanted", () => {
+  const doubleEpisode = async (second: { monitored?: boolean; onStreaming?: boolean }) => {
+    const conn = await makeConnection({ type: "SONARR" });
+    const show = await makeMediaItem(conn.id, { type: "TV", arrId: 1, title: "Show" });
+    await makeEpisode(show.id, { arrEpisodeId: 1, episodeNumber: 1, onStreaming: true, episodeFileId: 77 });
+    await makeEpisode(show.id, {
+      arrEpisodeId: 2,
+      episodeNumber: 2,
+      episodeFileId: 77,
+      streamingUnknown: true,
+      ...second,
+    });
+  };
+
+  it.each([true, false])(
+    "keeps a double episode's file while one half is wanted (applyChanges: %s)",
+    async (applyChanges) => {
+      await makeSettings({ applyChanges, deleteFiles: true, searchAtEnd: true });
+      await doubleEpisode({});
+      const run = await sweepAndWait();
+      expect(run.status).toBe("SUCCESS");
+      expect(run.unmonitoredEps).toBe(1);
+      expect(run.deletedFiles).toBe(0);
+      expect(callsTo("deleteEpisodeFiles")).toEqual([]);
+      // The second half of the old bug: having lost its file, it was re-fetched.
+      expect(callsTo("searchEpisodes")).toEqual([]);
+    }
+  );
+
+  it("deletes it once neither half is", async () => {
+    await makeSettings({ applyChanges: true, deleteFiles: true, searchAtEnd: false });
+    await doubleEpisode({ monitored: false });
+    expect((await sweepAndWait()).deletedFiles).toBe(1);
+  });
+
+  it("keeps a movie's file and download when Radarr refuses to unmonitor it", async () => {
+    await makeSettings({
+      applyChanges: true,
+      deleteFiles: true,
+      cancelQueuedDownloads: true,
+      searchAtEnd: false,
+    });
+    const conn = await makeConnection();
+    await makeMediaItem(conn.id, { arrId: 1, onStreaming: true, movieFileId: 5 });
+    // No cached file id: the path that looks the file up one movie at a time.
+    await makeMediaItem(conn.id, { arrId: 2, onStreaming: true, movieFileId: null });
+    arrQueue.set("radarr", [
+      { id: 9, movieId: 1, downloadId: "d", trackedDownloadState: "downloading" },
+    ]);
+    failing.add("radarr.setMoviesMonitored");
+
+    const run = await sweepAndWait();
+    expect(run.status).toBe("FAILED");
+    expect(run.deletedFiles).toBe(0);
+    for (const m of ["deleteMovieFiles", "deleteMovieFile", "removeFromQueue"]) {
+      expect(callsTo(m)).toEqual([]);
+    }
+    expect(await prisma.mediaItem.count({ where: { hasFile: true, monitored: true } })).toBe(2);
+  });
+
+  it("keeps episode files when Sonarr refuses to unmonitor", async () => {
+    await makeSettings({ applyChanges: true, deleteFiles: true, searchAtEnd: false });
+    const conn = await makeConnection({ type: "SONARR" });
+    const show = await makeMediaItem(conn.id, { type: "TV", arrId: 1 });
+    await makeEpisode(show.id, { arrEpisodeId: 1, onStreaming: true, episodeFileId: 7 });
+    failing.add("sonarr.setEpisodeMonitored");
+
+    const run = await sweepAndWait();
+    expect(run.status).toBe("FAILED");
+    expect(callsTo("deleteEpisodeFiles")).toEqual([]);
+    expect(callsTo("updateSeries")).toEqual([]);
+  });
+});
+
+describe("a library that could not be synced", () => {
+  it("is not swept or searched, and fails the run, while the others carry on", async () => {
+    await makeSettings({ applyChanges: true, deleteFiles: true, searchAtEnd: true });
+    const down = await makeConnection({ name: "Down" });
+    const up = await makeConnection({ name: "Up", baseUrl: "http://up.test:7878" });
+    await makeMediaItem(down.id, { arrId: 1, onStreaming: true, movieFileId: 5 });
+    await makeMediaItem(down.id, { arrId: 3, hasFile: false });
+    await makeMediaItem(up.id, { arrId: 2, onStreaming: true, movieFileId: 6 });
+    failedConnections = [{ id: down.id, name: "Down", error: "timed out" }];
+
+    const run = await sweepAndWait();
+    expect(run.status).toBe("FAILED");
+    expect(run.error).toContain("timed out");
+    expect(callsTo("setMoviesMonitored").map((c) => c.args)).toEqual([[[2], false]]);
+    expect(callsTo("deleteMovieFiles").map((c) => c.args)).toEqual([[[6]]]);
+    expect(callsTo("searchMovies")).toEqual([]);
+  });
+
+  it("leaves out a targeted title that could not be fetched", async () => {
+    await makeSettings({ applyChanges: true, searchAtEnd: false });
+    const conn = await makeConnection();
+    await makeMediaItem(conn.id, { arrId: 1, onStreaming: true });
+    await makeMediaItem(conn.id, { arrId: 2, onStreaming: true });
+    unrefreshedTitles = [{ connectionId: conn.id, arrId: 1 }];
+    const target = (arrId: number): SweepTarget => ({
+      connectionId: conn.id,
+      type: "MOVIE",
+      arrId,
+      title: `Movie ${arrId}`,
+    });
+
+    const run = await targetedSweepAndWait([target(1), target(2)]);
+    expect(run.status).toBe("FAILED");
+    expect(callsTo("setMoviesMonitored").map((c) => c.args)).toEqual([[[2], false]]);
+  });
+});
+
+describe("the change limit", () => {
+  /** Two deletions and one re-monitor: three changes. */
+  const setup = async (over: Record<string, unknown> = {}) => {
+    await makeSettings({
+      applyChanges: true,
+      deleteFiles: true,
+      searchAtEnd: false,
+      sweepChangeLimit: 2,
+      ...over,
+    });
+    const conn = await makeConnection();
+    await makeMediaItem(conn.id, { arrId: 1, title: "Gone", onStreaming: true, movieFileId: 5 });
+    await makeMediaItem(conn.id, { arrId: 2, onStreaming: true, movieFileId: 6 });
+    await makeMediaItem(conn.id, { arrId: 3, monitored: false, hasFile: false });
+  };
+
+  it("changes nothing when it would be exceeded, and says what it would have done", async () => {
+    await setup();
+    const run = await sweepAndWait();
+    expect(run).toMatchObject({ status: "FAILED", held: true, deletedFiles: 0, unmonitoredMovies: 0 });
+    expect(run.error).toContain("3 changes");
+    expect(JSON.stringify(run.log)).toContain("Would delete file for");
+    expect(arrCalls).toEqual([]);
+  });
+
+  it("lets a sweep of exactly the limit through", async () => {
+    await setup({ sweepChangeLimit: 3 });
+    const run = await sweepAndWait();
+    expect(run).toMatchObject({ status: "SUCCESS", held: false, deletedFiles: 2 });
+  });
+
+  it("applies once an admin approves it", async () => {
+    await setup();
+    const run = await awaitRun(await runSweep("manual", { ignoreChangeLimit: true }));
+    expect(run).toMatchObject({ status: "SUCCESS", deletedFiles: 2, remonitoredMovies: 1 });
+  });
+
+  it("does not hold a dry-run, which changes nothing anyway", async () => {
+    await setup({ applyChanges: false });
+    expect((await sweepAndWait()).status).toBe("SUCCESS");
+  });
+});
+
+describe("the grace period", () => {
+  const hoursAgo = (h: number) => new Date(Date.now() - h * 60 * 60 * 1000);
+
+  it("leaves a recently changed title alone, purge included, until it is over", async () => {
+    await makeSettings({
+      applyChanges: true,
+      deleteFiles: true,
+      purgeUnmonitoredFiles: true,
+      searchAtEnd: false,
+      streamingGraceDays: 2,
+    });
+    const conn = await makeConnection();
+    await makeMediaItem(conn.id, { arrId: 1, onStreaming: true, answerChangedAt: hoursAgo(47) });
+    // Just left streaming: a purge must not take the file it is about to want.
+    await makeMediaItem(conn.id, { arrId: 2, monitored: false, answerChangedAt: hoursAgo(1) });
+    await makeMediaItem(conn.id, { arrId: 3, onStreaming: true, answerChangedAt: hoursAgo(49) });
+    // Never changed, so there is nothing to wait out.
+    await makeMediaItem(conn.id, { arrId: 4, onStreaming: true });
+
+    const run = await sweepAndWait();
+    expect(run).toMatchObject({ unmonitoredMovies: 2, remonitoredMovies: 0, deletedFiles: 2 });
+    expect(callsTo("setMoviesMonitored").map((c) => c.args)).toEqual([[[3, 4], false]]);
+  });
+
+  it("does not delay an assumed episode", async () => {
+    await makeSettings({ applyChanges: true, searchAtEnd: false, streamingGraceDays: 7 });
+    const conn = await makeConnection({ type: "SONARR" });
+    const show = await makeMediaItem(conn.id, { type: "TV", arrId: 1 });
+    const base = { onStreaming: true, answerChangedAt: hoursAgo(1) };
+    await makeEpisode(show.id, { ...base, arrEpisodeId: 1, streamingInferred: true });
+    await makeEpisode(show.id, { ...base, arrEpisodeId: 2, episodeNumber: 2 });
+    expect((await sweepAndWait()).unmonitoredEps).toBe(1);
+  });
+});
+
+describe("space reclaimed", () => {
+  it.each([true, false])("adds up what is deleted (applyChanges: %s)", async (applyChanges) => {
+    await makeSettings({ applyChanges, deleteFiles: true, searchAtEnd: false });
+    const radarr = await makeConnection();
+    await makeMediaItem(radarr.id, { arrId: 1, onStreaming: true, sizeOnDisk: 1000 });
+    const sonarr = await makeConnection({ type: "SONARR" });
+    const show = await makeMediaItem(sonarr.id, { type: "TV", arrId: 1 });
+    // One file across two episodes frees its size once.
+    for (const n of [1, 2]) {
+      await makeEpisode(show.id, { arrEpisodeId: n, episodeNumber: n, onStreaming: true, episodeFileId: 7 });
+    }
+    episodeFiles = [{ id: 7, size: 200 }, { id: 8, size: 999 }];
+    expect((await sweepAndWait()).reclaimedBytes).toBe(1200);
+  });
+
+  it("costs the run nothing when Sonarr will not say", async () => {
+    await makeSettings({ applyChanges: true, deleteFiles: true, searchAtEnd: false });
+    const conn = await makeConnection({ type: "SONARR" });
+    const show = await makeMediaItem(conn.id, { type: "TV", arrId: 1 });
+    await makeEpisode(show.id, { onStreaming: true });
+    failing.add("sonarr.getEpisodeFiles");
+    expect(await sweepAndWait()).toMatchObject({ status: "SUCCESS", deletedFiles: 1, reclaimedBytes: 0 });
   });
 });

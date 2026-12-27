@@ -14,6 +14,7 @@
  */
 
 import type { MediaType, Prisma } from "@/generated/prisma/client";
+import { createHash } from "node:crypto";
 import { prisma, getSettings } from "./db";
 import {
   ArrError,
@@ -25,12 +26,14 @@ import {
   SKIP_TAG_LABEL,
   type RadarrMovie,
   type SonarrEpisode,
+  type ArrTag,
 } from "./arr";
 import { WatchmodeClient, matchSources, type WatchmodeTitleSource } from "./watchmode";
 import { lookupWatchmodeId, refreshTitleMap } from "./titlemap";
 import { sanitizeExternalUrl } from "./urls";
 import { mapWithConcurrency, syncConcurrency } from "./concurrency";
 import { RunAbortedError, type CheckAbort } from "./jobs";
+import { nextAnswerHistory } from "./sweepLimits";
 import {
   TmdbClient,
   matchTmdbProviders,
@@ -73,6 +76,17 @@ export interface SyncResult {
   taggedSkipped: number;
   /** Movies whose TMDB id no longer resolves (candidates for removal). */
   tmdbMissingMovies: number;
+  /**
+   * Connections whose library could not be read. Their rows are whatever the
+   * last good sync left, so nothing may be decided from them this time round.
+   * Reported here and not repeated in `errors`.
+   */
+  failedConnections: { id: number; name: string; error: string }[];
+  /**
+   * Titles a scoped sync was asked for and could not fetch — the same problem,
+   * one title wide.
+   */
+  unrefreshedTitles: { connectionId: number; arrId: number }[];
   errors: string[];
 }
 
@@ -122,8 +136,13 @@ export interface SyncOptions {
 interface NewEpisodeOptions {
   /** `Settings.recheckNewEpisodes` — see `newEpisodeRecheckDue`. */
   recheck: boolean;
-  /** `Settings.assumeNewEpisodesStream` — see `newEpisodesAwaitingStreaming`. */
+  /**
+   * `Settings.assumeNewEpisodesStream` — see `newEpisodesAwaitingStreaming` and
+   * `seasonEpisodesAssumedStreaming`.
+   */
   assume: boolean;
+  /** How long an episode counts as new — see `newEpisodeWindowMs`. */
+  windowMs: number;
 }
 
 /** How much of one connection a sync pass should cover. */
@@ -167,6 +186,35 @@ type MovieLookup =
        */
       ttlMs: number;
     };
+
+/**
+ * Fingerprint of the settings an availability answer was matched against.
+ *
+ * What is stored is "on *your* services", not everything the provider said, so
+ * a cached answer is only good while the selection behind it is unchanged.
+ * Kept per row rather than cleared when the settings are saved: ticking a
+ * service and unticking it again then costs nothing, and a sync stopped half way
+ * knows which titles it had already redone.
+ */
+export function availabilityKey(
+  provider: "tmdb" | "watchmode",
+  regions: string[],
+  services: number[],
+  types: string[]
+): string {
+  const parts = [
+    provider,
+    [...regions].sort(),
+    [...services].sort((a, b) => a - b),
+    [...types].sort(),
+  ];
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
+}
+
+/** Whether a stored answer was matched against different settings from `key`. */
+function matchedElsewhere(stored: string | null | undefined, key: string): boolean {
+  return !!stored && stored !== key;
+}
 
 /** How long a successful movie lookup stays good, per provider. */
 function movieTtlMs(lookup: MovieLookup): number {
@@ -212,12 +260,35 @@ export function parseAirDate(raw: string | undefined): Date | null {
 }
 
 /**
- * How long after airing an episode counts as "new" for the two newly-aired
- * behaviours below. Long enough to cover Watchmode's usual lag of a few days,
- * short enough that an episode which is never coming to the user's services
- * stops costing credits — and stops being assumed — within a week.
+ * The newly-aired window used when the Watchmode cache is switched off.
+ *
+ * Seven days covers Watchmode's usual lag of a few days while making sure an
+ * episode that is never coming to the user's services stops costing credits,
+ * and stops being assumed, within a week. It is also the cache window's own
+ * default, so on a default install the two are the same either way.
  */
-export const NEW_EPISODE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+export const DEFAULT_NEW_EPISODE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * How long after airing an episode counts as "new" for the newly-aired rules
+ * below: the configured Watchmode cache window.
+ *
+ * The cache window is the question these rules answer. It is how long a
+ * Watchmode answer is believed, so it is also how long a new episode can sit
+ * behind a stale "not on streaming" — and therefore how long it is worth
+ * re-checking or assuming before treating Watchmode's silence as an answer.
+ * Lengthening the window to save credits lengthens this with it, which costs
+ * more re-checks per episode but is the same trade the user made for the rest
+ * of the library.
+ *
+ * Caching switched off (a zero window) falls back to
+ * `DEFAULT_NEW_EPISODE_WINDOW_MS` rather than switching both rules off: with
+ * no cache nothing needs re-checking early, but Watchmode's lag is still
+ * there, and a zero-length window would make the assumption impossible.
+ */
+export function newEpisodeWindowMs(cacheTtlMs: number): number {
+  return cacheTtlMs > 0 ? cacheTtlMs : DEFAULT_NEW_EPISODE_WINDOW_MS;
+}
 
 /**
  * How often a series with an unconfirmed new episode is looked up again.
@@ -257,7 +328,8 @@ export interface AwaitingEpisode {
  * services in the meantime.
  *
  * An episode qualifies when it:
- *   - aired within `NEW_EPISODE_WINDOW_MS` (not in the future, not long gone);
+ *   - aired within `windowMs` (see `newEpisodeWindowMs`) — not in the future,
+ *     not long gone;
  *   - is not in `confirmed`, the episodes Watchmode itself put on the user's
  *     services (an assumption from an earlier pass does not count); and
  *   - directly follows, in season/episode order, an episode that *is* in
@@ -276,7 +348,8 @@ export interface AwaitingEpisode {
 export function newEpisodesAwaitingStreaming(
   episodes: NewEpisodeCandidate[],
   confirmed: Set<string>,
-  now: number
+  now: number,
+  windowMs: number
 ): AwaitingEpisode[] {
   const ordered = episodes
     .filter((e) => e.seasonNumber > 0)
@@ -287,13 +360,85 @@ export function newEpisodesAwaitingStreaming(
     const air = ep.airDateUtc;
     if (!air) continue;
     const age = now - air.getTime();
-    if (age < 0 || age > NEW_EPISODE_WINDOW_MS) continue;
+    if (age < 0 || age > windowMs) continue;
     const key = `${ep.seasonNumber}x${ep.episodeNumber}`;
     if (confirmed.has(key)) continue;
     const prev = ordered[i - 1];
     const previousKey = `${prev.seasonNumber}x${prev.episodeNumber}`;
     if (!confirmed.has(previousKey)) continue;
     out.push({ key, airDateUtc: air, previousKey });
+  }
+  return out;
+}
+
+/** An episode a season-wide assumption covers, and where its services come from. */
+export interface SeasonAssumedEpisode {
+  /** `${season}x${episode}`, the key the sync's maps use. */
+  key: string;
+  /** The latest of the season's settled episodes, all confirmed by Watchmode. */
+  sourceKey: string;
+}
+
+/**
+ * Episodes assumed on streaming because the rest of their season already is
+ * (`Settings.assumeNewEpisodesStream`, alongside `newEpisodesAwaitingStreaming`).
+ *
+ * The episode-by-episode rule only reaches one episode past the last confirmed
+ * one, so a season whose service drops two at once, or one Watchmode falls more
+ * than an episode behind on, still had episodes read as "not on streaming". This
+ * rule looks at the season instead: if its **settled** episodes — those that
+ * aired before `now − windowMs`, long enough ago for Watchmode to have caught
+ * up — are *all* confirmed on the user's services, the season is being released
+ * there, and every other episode of it is assumed to follow.
+ *
+ * "Every other" includes episodes that have not aired yet, and ones with no
+ * announced date. That is the point: they are unmonitored ahead of time, so
+ * Sonarr never grabs what the user's service is about to carry. The cost of
+ * being wrong is bounded the same way as everywhere else here. Once an
+ * assumed episode has itself been out longer than the window, it counts as
+ * settled; if Watchmode still has not confirmed it, the season no longer
+ * qualifies, and the assumption lifts from **all** of its remaining episodes at
+ * once — the show has stopped arriving on the service, and the next sweep
+ * re-monitors what it had unmonitored.
+ *
+ * A season with no settled episodes (a premiere still inside the window) gives
+ * nothing to go on and is left to the episode-by-episode rule, which reaches a
+ * premiere through the previous season's finale. Each season is judged on its
+ * own: an earlier season being on streaming says nothing about this one, since
+ * services often carry back seasons long before current ones. Specials
+ * (season 0) are ignored, as everywhere else in sync.
+ *
+ * Episodes already in `confirmed` are not returned — they need no assumption.
+ * Each assumed episode borrows the services of the season's latest settled
+ * episode, the closest evidence of where the season is being released now.
+ */
+export function seasonEpisodesAssumedStreaming(
+  episodes: NewEpisodeCandidate[],
+  confirmed: Set<string>,
+  now: number,
+  windowMs: number
+): SeasonAssumedEpisode[] {
+  const settledBefore = now - windowMs;
+  const bySeason = new Map<number, NewEpisodeCandidate[]>();
+  for (const e of episodes) {
+    if (e.seasonNumber <= 0) continue;
+    const list = bySeason.get(e.seasonNumber);
+    if (list) list.push(e);
+    else bySeason.set(e.seasonNumber, [e]);
+  }
+  const keyOf = (e: NewEpisodeCandidate) => `${e.seasonNumber}x${e.episodeNumber}`;
+  const out: SeasonAssumedEpisode[] = [];
+  for (const [, eps] of [...bySeason.entries()].sort(([a], [b]) => a - b)) {
+    eps.sort((a, b) => a.episodeNumber - b.episodeNumber);
+    const isSettled = (e: NewEpisodeCandidate) =>
+      e.airDateUtc !== null && e.airDateUtc.getTime() < settledBefore;
+    const settled = eps.filter(isSettled);
+    if (!settled.length || !settled.every((e) => confirmed.has(keyOf(e)))) continue;
+    const sourceKey = keyOf(settled[settled.length - 1]);
+    for (const e of eps) {
+      if (isSettled(e) || confirmed.has(keyOf(e))) continue;
+      out.push({ key: keyOf(e), sourceKey });
+    }
   }
   return out;
 }
@@ -307,10 +452,16 @@ export function newEpisodesAwaitingStreaming(
  * has been waiting at least `NEW_EPISODE_RECHECK_MS` since that lookup.
  *
  * What bounds the credits: one lookup per series per day at most, only for
- * series with an episode under a week old whose predecessor is confirmed on
- * the user's services, and it stops the moment Watchmode confirms the episode.
- * So a weekly show costs at most about eight lookups per episode in the worst
- * case (one on airing, then daily), and usually two or three.
+ * series with an episode inside the newly-aired window whose predecessor is
+ * confirmed on the user's services, and it stops the moment Watchmode confirms
+ * the episode. So on the default 7-day window a weekly show costs at most
+ * about eight lookups per episode in the worst case (one on airing, then
+ * daily), and usually two or three.
+ *
+ * Deliberately fed only by `newEpisodesAwaitingStreaming`, not by
+ * `seasonEpisodesAssumedStreaming`: the season rule covers unaired episodes
+ * that no lookup could confirm yet, and widening the recheck to it would spend
+ * credits on exactly those.
  */
 export function newEpisodeRecheckDue(
   awaiting: AwaitingEpisode[],
@@ -456,6 +607,8 @@ export async function runSync(
     tvMissingLinks: 0,
     taggedSkipped: 0,
     tmdbMissingMovies: 0,
+    failedConnections: [],
+    unrefreshedTitles: [],
     errors,
   };
 
@@ -710,6 +863,7 @@ export async function runSync(
           {
             recheck: settings.recheckNewEpisodes,
             assume: settings.assumeNewEpisodesStream,
+            windowMs: newEpisodeWindowMs(wmTtlMs),
           },
           checkAbort,
           scope
@@ -720,7 +874,11 @@ export async function runSync(
       // still worth syncing — but an abort is the run being told to stop, so it
       // has to escape this catch rather than be filed as a connection failure.
       if (e instanceof RunAbortedError) throw e;
-      errors.push(`[${conn.name}] ${(e as Error).message}`);
+      result.failedConnections.push({
+        id: conn.id,
+        name: conn.name,
+        error: (e as Error).message,
+      });
     }
   }
 
@@ -730,7 +888,17 @@ export async function runSync(
   //
   // A scoped sync must never advance it: it looked at a handful of series, so
   // moving the cursor would mark every *other* change in the feed as seen.
-  if (hasSonarr && wm && watchmodePlan === "paid" && !scopes) {
+  //
+  // Nor may a pass that could not read one of the instances: its series never
+  // saw the changes this feed just listed, and would wait out the whole cache
+  // window for them.
+  if (
+    hasSonarr &&
+    wm &&
+    watchmodePlan === "paid" &&
+    !scopes &&
+    !result.failedConnections.length
+  ) {
     await prisma.settings.update({
       where: { id: 1 },
       data: { watchmodeChangesCursor: syncStartedAt },
@@ -788,16 +956,15 @@ async function syncRadarr(
 ) {
   const client = new RadarrClient(conn.baseUrl, conn.apiKey);
   const movies = scope.arrIds
-    ? await fetchScoped(scope.arrIds, (id) => client.getMovie(id), conn, "movie", errors)
+    ? await fetchScoped(scope.arrIds, (id) => client.getMovie(id), conn, "movie", result)
     : await client.getMovies();
-  // Which tag ids mean "leave this title alone"? Tag lookup is a local *arr
-  // call, so it costs nothing against the streaming APIs.
-  let skipIds = new Set<number>();
-  try {
-    skipIds = resolveSkipTagIds(await client.getTags());
-  } catch (e) {
-    errors.push(`[${conn.name}] Could not read tags: ${(e as Error).message}`);
-  }
+  const skipIds = await readSkipTagIds(client);
+  const answerKey = availabilityKey(
+    lookup.kind,
+    lookup.regions,
+    lookup.kind === "tmdb" ? lookup.providerIds : lookup.serviceIds,
+    lookup.countedTypes
+  );
 
   // One read of the existing snapshot instead of a lookup per title. Used for
   // the freshness check and to carry cached availability forward on a skip.
@@ -814,6 +981,9 @@ async function syncRadarr(
       streamingInfo: true,
       tmdbMissing: true,
       skipped: true,
+      availabilityKey: true,
+      lastAnswer: true,
+      answerChangedAt: true,
     },
   });
   const existingByArrId = new Map(existingRows.map((r) => [r.arrId, r]));
@@ -839,6 +1009,7 @@ async function syncRadarr(
       monitored: movie.monitored,
       hasFile: movie.hasFile,
       movieFileId: movie.movieFile?.id ?? null,
+      sizeOnDisk: movie.movieFile?.size ?? null,
       lastSyncedAt: syncedAt,
     };
     const key = {
@@ -856,6 +1027,8 @@ async function syncRadarr(
         onStreaming: false,
         streamingUnknown: true,
         streamingInfo: [],
+        lastAnswer: null,
+        answerChangedAt: null,
       };
       await prisma.mediaItem.upsert({
         where: key,
@@ -879,6 +1052,7 @@ async function syncRadarr(
       !existing.skipped &&
       !existing.streamingUnknown &&
       !existing.tmdbMissing &&
+      !matchedElsewhere(existing.availabilityKey, answerKey) &&
       !!existing.providerSyncedAt &&
       now - existing.providerSyncedAt.getTime() < movieTtlMs(lookup);
 
@@ -909,6 +1083,15 @@ async function syncRadarr(
       streamingInfo: asJson(answer.streamingInfo),
       // Only start the freshness clock on a lookup that actually answered.
       providerSyncedAt: answer.streamingUnknown ? null : syncedAt,
+      // Likewise only an answer moves the key. Left behind on a failure, it is
+      // how the next success still knows the settings changed in between.
+      ...(answer.streamingUnknown ? {} : { availabilityKey: answerKey }),
+      ...nextAnswerHistory(
+        existing,
+        answer.streamingUnknown ? null : onStreaming,
+        syncedAt,
+        matchedElsewhere(existing?.availabilityKey, answerKey)
+      ),
       ...(answer.watchmodeId !== undefined ? { watchmodeId: answer.watchmodeId } : {}),
     };
 
@@ -1097,14 +1280,10 @@ async function syncSonarr(
 ) {
   const client = new SonarrClient(conn.baseUrl, conn.apiKey);
   const seriesList = scope.arrIds
-    ? await fetchScoped(scope.arrIds, (id) => client.getSeriesById(id), conn, "series", errors)
+    ? await fetchScoped(scope.arrIds, (id) => client.getSeriesById(id), conn, "series", result)
     : await client.getSeries();
-  let skipIds = new Set<number>();
-  try {
-    skipIds = resolveSkipTagIds(await client.getTags());
-  } catch (e) {
-    errors.push(`[${conn.name}] Could not read tags: ${(e as Error).message}`);
-  }
+  const skipIds = await readSkipTagIds(client);
+  const answerKey = availabilityKey("watchmode", regions, serviceIds, countedTypes);
 
   // One read of the existing snapshot for the whole connection, without the
   // episode rows: those are only needed for series we end up skipping, and
@@ -1119,6 +1298,7 @@ async function syncSonarr(
       providerLinksSyncedAt: true,
       streamingUnknown: true,
       streamingInfo: true,
+      availabilityKey: true,
     },
   });
   const existingByArrId = new Map(existingRows.map((r) => [r.arrId, r]));
@@ -1218,8 +1398,10 @@ async function syncSonarr(
     }));
 
     // Decide whether we can skip the (metered) Watchmode episodes call.
+    const settingsChanged = matchedElsewhere(existing?.availabilityKey, answerKey);
     const fresh =
       !scope.force &&
+      !settingsChanged &&
       !!existing?.providerSyncedAt &&
       now - existing.providerSyncedAt.getTime() < ttlMs;
     const changed =
@@ -1258,7 +1440,7 @@ async function syncSonarr(
           .map((e) => `${e.seasonNumber}x${e.episodeNumber}`)
       );
       newEpisodeRecheck = newEpisodeRecheckDue(
-        newEpisodesAwaitingStreaming(candidates, confirmed, now),
+        newEpisodesAwaitingStreaming(candidates, confirmed, now, newEpisodes.windowMs),
         existing!.providerSyncedAt!,
         now
       );
@@ -1327,16 +1509,26 @@ async function syncSonarr(
       streamingUnknown = true;
     }
 
-    // Newly aired episodes that borrow their predecessor's services until
-    // Watchmode lists them (`Settings.assumeNewEpisodesStream`). `wmMap` holds
-    // only episodes Watchmode matched to the user's services — assumed rows
-    // were dropped on the way in — so it is exactly the "confirmed" set. Not
-    // attempted when the series lookup failed: with no answer at all there is
-    // no confirmed predecessor to borrow from.
+    // Episodes assumed on streaming until Watchmode lists them
+    // (`Settings.assumeNewEpisodesStream`): newly aired ones that borrow their
+    // predecessor's services, and every unsettled episode of a season whose
+    // settled episodes are all confirmed. `wmMap` holds only episodes Watchmode
+    // matched to the user's services — assumed rows were dropped on the way in
+    // — so it is exactly the "confirmed" set. Not attempted when the series
+    // lookup failed: with no answer at all there is nothing to borrow from.
+    // The predecessor rule goes first because its evidence is the nearer one;
+    // the season rule only fills in what it left.
     const assumed = new Map<string, ReturnType<typeof streamingInfoJson>>();
     if (newEpisodes.assume && !streamingUnknown) {
-      for (const a of newEpisodesAwaitingStreaming(candidates, new Set(wmMap.keys()), now)) {
+      const confirmedKeys = new Set(wmMap.keys());
+      const { windowMs } = newEpisodes;
+      for (const a of newEpisodesAwaitingStreaming(candidates, confirmedKeys, now, windowMs)) {
         const borrowed = wmMap.get(a.previousKey);
+        if (borrowed?.length) assumed.set(a.key, borrowed);
+      }
+      for (const a of seasonEpisodesAssumedStreaming(candidates, confirmedKeys, now, windowMs)) {
+        if (assumed.has(a.key)) continue;
+        const borrowed = wmMap.get(a.sourceKey);
         if (borrowed?.length) assumed.set(a.key, borrowed);
       }
     }
@@ -1365,6 +1557,7 @@ async function syncSonarr(
         skipped: false,
         lastSyncedAt: syncedAt,
         providerSyncedAt: pulledFresh ? syncedAt : null,
+        availabilityKey: pulledFresh ? answerKey : null,
       },
       update: {
         title: series.title,
@@ -1379,9 +1572,23 @@ async function syncSonarr(
         lastSyncedAt: syncedAt,
         // Advance the provider timestamp only when we pulled fresh; leave it
         // untouched when skipping so the TTL keeps counting from the real pull.
-        ...(pulledFresh ? { providerSyncedAt: syncedAt } : {}),
+        ...(pulledFresh ? { providerSyncedAt: syncedAt, availabilityKey: answerKey } : {}),
       },
     });
+
+    // The rows below replace the stored ones, so each episode's answer history
+    // has to be read out first or every sync would start it over. Three narrow
+    // columns, for the reason sweepSonarr gives about `streamingInfo`.
+    const histories = new Map(
+      existing
+        ? (
+            await prisma.episode.findMany({
+              where: { mediaId: existing.id },
+              select: { arrEpisodeId: true, lastAnswer: true, answerChangedAt: true },
+            })
+          ).map((e) => [e.arrEpisodeId, e])
+        : []
+    );
 
     // Replace the episode snapshot atomically so a failure mid-loop can't
     // leave a series with a partial set of episodes.
@@ -1415,6 +1622,12 @@ async function syncSonarr(
         streamingUnknown: episodeUnknown,
         streamingInferred: !!assumedSources,
         streamingInfo: asJson(matched),
+        ...nextAnswerHistory(
+          histories.get(ep.id),
+          episodeUnknown || assumedSources ? null : onStreaming,
+          syncedAt,
+          settingsChanged
+        ),
       };
     });
 
@@ -1486,6 +1699,22 @@ async function syncSonarr(
 
 /* --------------------------- Scoped sync helpers -------------------------- */
 
+/**
+ * Which tag ids mean "leave this title alone" on one instance.
+ *
+ * Deliberately not caught. Carrying on without the list reads every `ss-skip`
+ * title as an ordinary one, and the sweep would then delete files it was
+ * explicitly told never to touch. A local *arr call, so it costs nothing against
+ * the streaming APIs.
+ */
+async function readSkipTagIds(client: { getTags(): Promise<ArrTag[]> }): Promise<Set<number>> {
+  try {
+    return resolveSkipTagIds(await client.getTags());
+  } catch (e) {
+    throw new Error(`Could not read tags: ${(e as Error).message}`);
+  }
+}
+
 /** Group targets into one scope per connection. */
 function scopeByConnection(targets: SyncTarget[], force: boolean): Map<number, SyncScope> {
   const byConnection = new Map<number, Set<number>>();
@@ -1514,9 +1743,9 @@ function arrIdFilter(scope: SyncScope) {
 async function fetchScoped<T>(
   arrIds: number[],
   fetchOne: (id: number) => Promise<T>,
-  conn: { name: string },
+  conn: { id: number; name: string },
   what: string,
-  errors: string[]
+  result: SyncResult
 ): Promise<T[]> {
   const out: T[] = [];
   for (const id of arrIds) {
@@ -1525,7 +1754,8 @@ async function fetchScoped<T>(
       if (item) out.push(item);
     } catch (e) {
       if (e instanceof ArrError && e.status === 404) continue;
-      errors.push(`[${conn.name}] ${what} ${id}: ${(e as Error).message}`);
+      result.errors.push(`[${conn.name}] ${what} ${id}: ${(e as Error).message}`);
+      result.unrefreshedTitles.push({ connectionId: conn.id, arrId: id });
     }
   }
   return out;

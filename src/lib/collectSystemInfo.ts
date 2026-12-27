@@ -200,6 +200,10 @@ async function configInfo(): Promise<ConfigInfo | null> {
       recheckNewEpisodes: s.recheckNewEpisodes,
       assumeNewEpisodesStream: s.assumeNewEpisodesStream,
       searchAtEnd: s.searchAtEnd,
+      sweepChangeLimit: s.sweepChangeLimit,
+      streamingGraceDays: s.streamingGraceDays,
+      runLogRetentionDays: s.runLogRetentionDays,
+      notifications: s.notifyUrl ? s.notifyKind : null,
       removeMissingTmdbMovies: s.removeMissingTmdbMovies,
       // Presence only — the decrypted values never leave this function.
       watchmodeApiKeySet: !!s.watchmodeApiKey,

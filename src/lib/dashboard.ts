@@ -65,9 +65,18 @@ export interface DashboardMovie {
   lastSyncedAt: Date;
 }
 
+/** A title carrying the skip tag, listed so it can be put back in the sweep. */
+export interface DashboardSkipped {
+  id: number;
+  type: "TV" | "MOVIE";
+  title: string;
+  year: number | null;
+}
+
 export interface DashboardData {
   tvShows: DashboardTvShow[];
   movies: DashboardMovie[];
+  skipped: DashboardSkipped[];
   counts: { movies: number; tv: number };
   lastRun: {
     id: number;
@@ -83,7 +92,7 @@ export interface DashboardData {
  *  - Movies on streaming, with monitored/unmonitored flag.
  */
 export async function getDashboardData(): Promise<DashboardData> {
-  const [tv, movies, lastRun, totals] = await Promise.all([
+  const [tv, movies, lastRun, totals, skipped] = await Promise.all([
     prisma.mediaItem.findMany({
       where: { type: "TV", onStreaming: true },
       orderBy: { title: "asc" },
@@ -123,6 +132,11 @@ export async function getDashboardData(): Promise<DashboardData> {
     prisma.mediaItem.groupBy({
       by: ["type"],
       _count: { _all: true },
+    }),
+    prisma.mediaItem.findMany({
+      where: { skipped: true },
+      orderBy: { title: "asc" },
+      select: { id: true, type: true, title: true, year: true },
     }),
   ]);
 
@@ -168,6 +182,7 @@ export async function getDashboardData(): Promise<DashboardData> {
   return {
     tvShows,
     movies: movieList,
+    skipped,
     counts: {
       movies: totals.find((t) => t.type === "MOVIE")?._count._all ?? 0,
       tv: totals.find((t) => t.type === "TV")?._count._all ?? 0,

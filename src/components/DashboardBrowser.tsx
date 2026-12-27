@@ -2,6 +2,8 @@
 
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { Poster } from "./Poster";
+import { SkipButton } from "./SkipButton";
+import { useIsAdmin } from "@/lib/useIsAdmin";
 import {
   OTHER_LETTER,
   RAIL_LETTERS,
@@ -173,6 +175,7 @@ export function DashboardBrowser({
   tvShows: DashboardTvShow[];
   movies: DashboardMovie[];
 }) {
+  const isAdmin = useIsAdmin();
   const [query, setQuery] = useState("");
   // Typing stays responsive on big libraries: the grids re-filter at their own
   // pace while the input updates immediately.
@@ -391,6 +394,7 @@ export function DashboardBrowser({
                       </div>
                     </div>
                     <ProviderLogos services={s.services} title={s.title} />
+                    {isAdmin && <SkipButton id={s.id} title={s.title} skip />}
                   </div>
                 </div>
               );
@@ -432,6 +436,7 @@ export function DashboardBrowser({
                       </span>
                     </div>
                     <ProviderLogos services={m.services} title={m.title} />
+                    {isAdmin && <SkipButton id={m.id} title={m.title} skip />}
                   </div>
                 </div>
               );

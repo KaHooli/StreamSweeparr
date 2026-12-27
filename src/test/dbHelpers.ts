@@ -5,7 +5,7 @@
  * about, so a failure points at one behaviour rather than at shared state.
  */
 import { prisma } from "@/lib/db";
-import type { ArrType, MediaType } from "@/generated/prisma/client";
+import type { ArrType, MediaType, Prisma } from "@/generated/prisma/client";
 
 /** Empty every table the suite touches. */
 export async function resetDatabase() {
@@ -52,12 +52,17 @@ export async function makeMediaItem(
     movieFileId: number | null;
     onStreaming: boolean;
     streamingUnknown: boolean;
+    streamingInfo: Prisma.InputJsonValue;
     tmdbMissing: boolean;
     skipped: boolean;
     tmdbId: number | null;
     watchmodeId: number | null;
     providerSyncedAt: Date | null;
     lastSyncedAt: Date;
+    sizeOnDisk: number;
+    availabilityKey: string;
+    lastAnswer: boolean;
+    answerChangedAt: Date;
   }> = {}
 ) {
   return prisma.mediaItem.create({
@@ -71,12 +76,17 @@ export async function makeMediaItem(
       movieFileId: over.movieFileId === undefined ? 500 : over.movieFileId,
       onStreaming: over.onStreaming ?? false,
       streamingUnknown: over.streamingUnknown ?? false,
+      ...(over.streamingInfo !== undefined ? { streamingInfo: over.streamingInfo } : {}),
       tmdbMissing: over.tmdbMissing ?? false,
       skipped: over.skipped ?? false,
       tmdbId: over.tmdbId === undefined ? 100 : over.tmdbId,
       ...(over.watchmodeId !== undefined ? { watchmodeId: over.watchmodeId } : {}),
       ...(over.providerSyncedAt !== undefined ? { providerSyncedAt: over.providerSyncedAt } : {}),
       ...(over.lastSyncedAt !== undefined ? { lastSyncedAt: over.lastSyncedAt } : {}),
+      sizeOnDisk: over.sizeOnDisk,
+      availabilityKey: over.availabilityKey,
+      lastAnswer: over.lastAnswer,
+      answerChangedAt: over.answerChangedAt,
     },
   });
 }
@@ -93,7 +103,9 @@ export async function makeEpisode(
     airDateUtc: Date | null;
     onStreaming: boolean;
     streamingUnknown: boolean;
+    streamingInfo: Prisma.InputJsonValue;
     streamingInferred: boolean;
+    answerChangedAt: Date;
   }> = {}
 ) {
   return prisma.episode.create({
@@ -110,7 +122,9 @@ export async function makeEpisode(
       episodeFileId: over.episodeFileId === undefined ? 900 : over.episodeFileId,
       onStreaming: over.onStreaming ?? false,
       streamingUnknown: over.streamingUnknown ?? false,
+      ...(over.streamingInfo !== undefined ? { streamingInfo: over.streamingInfo } : {}),
       streamingInferred: over.streamingInferred ?? false,
+      answerChangedAt: over.answerChangedAt,
     },
   });
 }

@@ -162,6 +162,9 @@ export const SETTINGS_SECRET_FIELDS = [
   // it still lets anyone holding it list the library, so it is treated as a
   // credential like the rest.
   "feedToken",
+  // Anyone holding a Discord webhook URL can post to that channel, so the whole
+  // URL is the credential.
+  "notifyUrl",
 ] as const;
 
 export type SettingsSecretField = (typeof SETTINGS_SECRET_FIELDS)[number];

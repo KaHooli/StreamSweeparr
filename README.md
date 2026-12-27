@@ -67,6 +67,7 @@ just that one title is swept.
 [Run options](#-every-run-option-in-plain-english) ·
 [Seasons &amp; shows](#-seasons-and-shows-follow-their-episodes) ·
 [Scheduled sweeps](#-scheduled-sweeps) ·
+[Notifications](#-notifications) ·
 [Sweep on add](#-sweeping-new-titles-as-theyre-added) ·
 [Skipping titles](#-keeping-titles-out-of-the-sweep) ·
 [Streaming links for other apps](#-sharing-streaming-links-with-other-apps) ·
@@ -441,8 +442,23 @@ progress, so a big library never leaves you staring at a spinner. Only one run
 happens at a time; if a run dies unexpectedly its lock is reclaimed
 automatically.
 
-The **Runs** page keeps the full step-by-step log and the counts for every run
-you've ever done, dry-run or live.
+The **Runs** page keeps the full step-by-step log and the counts for your recent
+runs, dry-run or live, including how much **space** the deleted files took up
+(or, in a dry-run, would have). That is the size Sonarr and Radarr report: a file
+that is still hard-linked by your download client, or that goes to a recycle bin,
+doesn't free its space until the other copy goes too. When a sweep acts on something because it's
+on streaming, the log names the services it matched — `Unmonitor 65 episode(s)
+of "Veep" (on streaming; HBO Max).` — so a surprising decision can be traced to
+the service behind it. For a batch of episodes, that is every service any of
+them matched.
+
+### When a sweep can't see part of your library
+
+If Sonarr or Radarr can't be reached, or won't say which titles are tagged
+`ss-skip`, the sweep **leaves that instance alone** rather than acting on what it
+knew last time. Your other instances are swept as usual, and the run ends
+**FAILED** so you know it was partial. In the same way, if a title can't be
+unmonitored its file is kept: still monitored, it would only be downloaded again.
 
 ### Stopping a run
 
@@ -477,6 +493,10 @@ runs on the same page.
 - **Movies on streaming** — a **Monitored / Unmonitored** badge per film.
 - **Provider logos** under each card link to that title on that service — a
   direct deep link where one exists, otherwise the service's own search for it.
+- **Never sweep** under each card (administrators only) tags the title
+  [`ss-skip`](#-keeping-titles-out-of-the-sweep) for you. Titles tagged that way
+  are listed under **Never swept** at the bottom of the page, where **Sweep
+  again** takes the tag off.
 - **Search** narrows both grids as you type — by title, year, or streaming
   service, so "netflix 2019" is a valid thing to ask for. Press <kbd>/</kbd> to
   jump to the box from anywhere on the page, <kbd>Esc</kbd> to clear it. It
@@ -530,8 +550,11 @@ All of these live under **Settings → Run options**.
 | **Remove files for all unmonitored items** | ❌ off | Wider: at the end of a sweep, delete the file for **every** unmonitored movie/episode, including a back-catalogue you unmonitored by hand years ago. See below. |
 | **Remove movies deleted from TMDB** | ✅ on | If TMDB says a movie's id no longer exists, remove it from Radarr. **Files are kept.** |
 | **Re-check newly aired episodes** | ✅ on | Watchmode usually takes a few days to list a new episode's services. While it hasn't, look the show up again once a day instead of waiting out the [cache window](#-keeping-api-usage-low). Costs a few credits per new episode. See below. |
-| **Assume newly aired episodes are on streaming** | ✅ on | Until Watchmode lists it, treat a new episode as being on the same services as the episode before it, so it's unmonitored instead of grabbed. The file and download options apply to it as to any other episode on streaming. See below. |
+| **Assume newly aired episodes are on streaming** | ✅ on | Until Watchmode lists them, treat a new episode as being on the same services as the one before it — and, once a season's older episodes are all on your services, every remaining episode of that season, unaired ones included — so they're unmonitored instead of grabbed. The file and download options apply to them as to any other episode on streaming. See below. |
 | **Search monitored items at end of run** | ✅ on | Trigger a Sonarr/Radarr search once the sweep finishes, for everything still monitored that is **missing its file**. See below. |
+| **Change limit** | No limit | Stop a LIVE sweep, before it changes anything, if it would make more than this many changes. See below. |
+| **Grace period** | Act immediately | Wait this many days after a title joins or leaves your services before acting on it. See below. |
+| **Keep run logs for** | 90 days | Older runs are deleted after each sync or sweep. The 20 the Runs page lists are always kept. |
 | **Scheduled sweeps** | ❌ off | Run the sweep on a timer — see [below](#-scheduled-sweeps). |
 
 Every destructive option above is **LIVE-mode only**. In a dry-run they just
@@ -542,6 +565,53 @@ print `Would delete …` / `Would remove …`.
 > because LIVE mode is off. Before you flip the master switch, decide whether
 > you actually want files deleted, or just unmonitored. A dry-run tells you
 > exactly which files are in scope.
+
+<details>
+<summary><b>"Change limit" — a safety stop for LIVE sweeps</b></summary>
+
+A wrong setting or a bad day at a provider can make a whole library look as if it
+joined or left streaming at once. With a limit set, a LIVE sweep works out
+everything it would do first, and if that is **more** than the limit it changes
+nothing at all. The run shows as **HELD** on the **Runs** page, with the full list
+in its log.
+
+What counts: files deleted, movies removed from Radarr, downloads cancelled, and
+titles re-monitored (each of those is a download about to start). Unmonitoring
+doesn't count — it is easily put back.
+
+If the list looks right, press **Apply anyway** on that run
+(administrators only; it asks you to confirm). It syncs and sweeps
+again without the limit, that once, so anything that has changed since is
+included. Otherwise the next sweep checks again, and is held again if nothing has
+changed. New titles held on their way in from a webhook are not retried; a later
+full sweep covers them.
+
+It's off by default because the first LIVE sweep of an existing library is
+usually, and rightly, a big one.
+
+</details>
+
+<details>
+<summary><b>"Grace period" — riding out short licensing gaps</b></summary>
+
+Titles sometimes drop off a service for a day or two and come back. Without a
+grace period that is a delete, a download and another delete. With one, a title
+whose answer has **changed** is left completely alone — monitoring, files and
+downloads — until the new answer has stood for that long.
+
+It doesn't slow down anything that isn't a change:
+
+- a **newly added** title is swept straight away, whichever way it is answered;
+- so is one whose answer changed because **you** changed your countries, services
+  or source types;
+- episodes **assumed** to be on streaming are unaffected, since that option
+  exists to act early.
+
+With that option off, a new episode Watchmode first lists as "not on your
+services" and then adds does wait, because to the app that is a change. The wait
+is counted from the sync that noticed.
+
+</details>
 
 <details>
 <summary><b>"Cancel downloads in progress" — read before enabling</b></summary>
@@ -583,6 +653,8 @@ What it does **not** do, deliberately:
   episodes, and cancelling it takes all of them. So a shared download is only
   cancelled when **every** episode riding on it is in scope; a pack where nine
   episodes are unwanted and the tenth is still monitored is left to finish.
+- **It doesn't break up a double episode either.** The same goes for files: one
+  file covering two episodes is only deleted when neither of them is wanted.
 - **It doesn't interrupt an import.** A download that has finished and is being
   imported is left alone — it's a file at that point, and the ordinary file
   deletion rules pick it up on the next run.
@@ -644,7 +716,7 @@ it was wrong you can simply re-add the title. Removals are counted on the
 </details>
 
 <details>
-<summary><b>Newly aired episodes — why Watchmode lags, and the two options for it</b></summary>
+<summary><b>Newly aired episodes — why Watchmode lags, and the options for it</b></summary>
 
 When a new episode lands on a service you pay for, Watchmode typically takes a
 few days to list it there. Until then it either leaves the episode out or lists
@@ -654,32 +726,51 @@ cache window — 7 days by default — so even after Watchmode catches up the ap
 may not ask again for most of a week. A show you stream week to week could sit
 monitored, and get grabbed, for a week or more.
 
-Both options act only on an episode that:
+"Newly aired" means **within your Watchmode cache window** (**Settings →
+Watchmode → Cache lookups for**, 7 days by default) — the same window that
+decides how long a Watchmode answer is believed, and so how long a new episode
+can sit behind a stale one. With caching set to **Disabled**, it's 7 days.
 
-- aired **within the last 7 days**,
+**Re-check newly aired episodes** acts on an episode that:
+
+- aired within that window,
 - isn't yet confirmed by Watchmode on your services, and
 - comes **straight after an episode that is** — the sign that this show is
   released on your service as it airs. A season premiere counts the previous
   season's finale. A show you don't stream, or one your service runs a season
-  behind on, never qualifies, so it costs nothing and is never assumed.
+  behind on, never qualifies, so it costs nothing.
 
-**Re-check newly aired episodes** looks such a show up again instead of serving
-it from cache: once if it hasn't been looked up since the episode aired, then at
-most daily until Watchmode confirms it or the week is up. That's usually two or
-three extra credits per new episode, eight at worst. The run log says how many
-episode fetches were these early re-checks.
+It looks such a show up again instead of serving it from cache: once if it
+hasn't been looked up since the episode aired, then at most daily until
+Watchmode confirms it or the window is up. On the default 7-day window that's
+usually two or three extra credits per new episode, eight at worst — a longer
+window means more. The run log says how many episode fetches were these early
+re-checks.
 
-**Assume newly aired episodes are on streaming** fills the gap until then: the
-new episode is treated as being on the same services as the one before it. A
-sweep will unmonitor it, so Sonarr doesn't grab what you're about to be able to
-stream, and from there it's **handled like any other episode on streaming**:
-**Delete files when unmonitoring**, **Remove files for all unmonitored items**
-and **Cancel downloads in progress** all apply to it as they're set. If
-Watchmode still hasn't confirmed it after a week, the assumption lapses, and the
-next sweep re-monitors the episode and searches for it like anything else that
-isn't on streaming — so a file deleted on a guess that turned out wrong is
-fetched again, not lost for good. The run log marks which unmonitored episodes
-were assumptions.
+**Assume newly aired episodes are on streaming** fills the gap until then. It
+covers two cases:
+
+- **The next episode.** The same episode the re-check looks for is treated as
+  being on the same services as the one before it.
+- **The rest of the season.** If every episode of a season that aired *before*
+  the window started is confirmed on your services, the season is clearly being
+  released there, so **every other episode of that season is assumed to
+  follow** — ones that aired inside the window, and ones that haven't aired yet
+  or have no date. Those future episodes are unmonitored ahead of time, so
+  Sonarr never grabs them. Each season is judged on its own: a back season being
+  on streaming says nothing about the current one.
+
+A sweep unmonitors an assumed episode, so Sonarr doesn't grab what you're about
+to be able to stream, and from there it's **handled like any other episode on
+streaming**: **Delete files when unmonitoring**, **Remove files for all
+unmonitored items** and **Cancel downloads in progress** all apply to it as
+they're set. If an assumed episode is still unconfirmed once it's older than the
+window, the assumption lapses — and for the season rule, it lapses for **every
+remaining episode of that season at once**, since the show has evidently stopped
+arriving on your service. The next sweep re-monitors those episodes and searches
+for them like anything else that isn't on streaming, so a file deleted on a
+guess that turned out wrong is fetched again, not lost for good. The run log
+marks which unmonitored episodes were assumptions.
 
 </details>
 
@@ -807,6 +898,28 @@ Things worth knowing:
   the scheduled one steps aside until the next interval.
 - **Multiple replicas are safe** — exactly one instance claims each slot. Set
   `SWEEP_SCHEDULER=off` to opt an instance out entirely.
+
+---
+
+## 🔔 Notifications
+
+**Settings → Run options → Notifications** sends a message when a run needs
+attention, so a scheduled sweep that fails at 3am doesn't go unnoticed.
+
+| Send to | URL |
+|---|---|
+| **Discord** | A channel's webhook URL (*Channel settings → Integrations → Webhooks*) |
+| **ntfy** | Your topic, e.g. `https://ntfy.sh/my-topic` |
+| **Webhook (JSON)** | Anything that accepts a `POST` with `{ event, title, message, run }` |
+
+There are two switches, both on once a URL is saved: **When a run fails** (which
+includes one stopped by the change limit) and **When a sweep deletes something**.
+Dry-runs only ever tell you about failures, and a run you abort says nothing.
+
+**Send a test** checks the saved URL. The URL is encrypted in the database and
+never shown again, because anyone who has it can post to your channel. A service
+on your own network needs `SSRF_ALLOW_PRIVATE=true`, just like Sonarr and Radarr.
+A message that can't be delivered is written to the container log and not retried.
 
 ---
 
@@ -979,8 +1092,9 @@ appears once, with the best link from either.
 
 ## 🏷 Keeping titles out of the sweep
 
-Tag a series in Sonarr or a movie in Radarr with **`ss-skip`** (case doesn't
-matter) and StreamSweeparr leaves it completely alone:
+Press **Never sweep** under a title on the dashboard, or tag it **`ss-skip`** in
+Sonarr or Radarr yourself (case doesn't matter; the button does the same thing),
+and StreamSweeparr leaves it completely alone:
 
 - its streaming availability is **never looked up** — so it costs you no API quota
 - its monitored state is **never changed**
@@ -989,7 +1103,8 @@ matter) and StreamSweeparr leaves it completely alone:
 
 Tagged titles don't appear in the "on streaming" lists either, because the app
 deliberately has no availability data for them. Remove the tag and the next sync
-picks the title straight back up. The run log reports how many titles were
+picks the title straight back up. (The dashboard button is refused while a sync or
+sweep is running, since that run may already have the title in hand.) The run log reports how many titles were
 ignored this way.
 
 This is the right tool for the film you rewatch every Christmas, the show your
@@ -1085,6 +1200,7 @@ The tab is **administrators only**, and so is the endpoint behind it.
 | **The first sync is slow** | Nothing is cached yet, so every title gets looked up once | Normal. Every sync after that is far cheaper — [why](#-keeping-api-usage-low) |
 | **The run log says Watchmode or TMDB is rate limiting requests** | Requests are arriving faster than the provider allows — not the same as running out of credit | The sync paces itself and carries on. If it keeps happening, lengthen the cache window or lower `SYNC_CONCURRENCY` — [detail](#-keeping-api-usage-low) |
 | **Cancelling downloads times out on a big first clear-out** | Each cancellation makes Sonarr/Radarr call your download client, one after another | The sweep sends them in small batches and allows two minutes per batch. If it still times out, your download client is the slow part — the next sweep picks up whatever was left |
+| **A sweep fails with "Expected query to return 200 rows but returned 197"** | Sonarr rejects a whole batch of file deletions if any file in it is listed twice or is already gone. Versions before this was fixed listed a double episode's file twice | Update. If it still happens, a file changed in Sonarr mid-sweep — the next sweep re-reads the library and retries |
 | **Sonarr's webhook Test fails with 503** | Webhook sweeps are switched off in StreamSweeparr | Turn on **Settings → Run options → Sweep new titles as they're added** |
 | **Sonarr's webhook Test fails with 401** | Wrong or missing token — usually a URL copied before the token was regenerated | Re-copy the URL from the settings card into every *arr |
 | **Sonarr's webhook Test fails with 409** | You have several Sonarrs and the URL doesn't say which | Use the per-connection URL from the card; it ends with `&connection=<id>` |
@@ -1246,10 +1362,12 @@ and `pg_restore` commands, and they work anywhere Docker does.
 - **Assumed episodes follow your file settings.** A newly aired episode assumed
   on streaming ahead of Watchmode is unmonitored and, if your file options say
   so, has its file deleted or its download cancelled — before Watchmode has
-  confirmed it. If that guess is wrong, the assumption lapses after a week and
-  the episode is re-monitored and searched for again. Turn off **Assume newly
-  aired episodes are on streaming** if you'd rather nothing happened until
-  Watchmode confirms.
+  confirmed it — and, once a season's older episodes are all on streaming, its
+  unaired episodes are unmonitored ahead of time too. If that guess is wrong,
+  the assumption lapses once the episode is older than the Watchmode cache
+  window, and the episode is re-monitored and searched for again. Turn off
+  **Assume newly aired episodes are on streaming** if you'd rather nothing
+  happened until Watchmode confirms.
 - **Transient failures never cause churn.** If a title's status can't be
   determined, it's flagged *unknown* and never re-monitored on that basis.
 - **API keys are encrypted at rest** and never sent back to the browser — the UI
@@ -1513,10 +1631,11 @@ The same applies to a series Watchmode has no id for, or one whose lookup
 failed: every episode of it is unknown, and the sweep leaves the lot alone.
 
 The one place the app answers ahead of Watchmode is a **newly aired episode** of
-a show you already stream, and only if **Assume newly aired episodes are on
-streaming** is on — see [the run options](#-every-run-option-in-plain-english).
-That answer is flagged as an assumption, lapses a week after the episode airs,
-and is otherwise acted on like any other.
+a show you already stream — or the rest of a season whose older episodes are all
+on your services — and only if **Assume newly aired episodes are on streaming**
+is on; see [the run options](#-every-run-option-in-plain-english). That answer is
+flagged as an assumption, lapses once the episode is older than the Watchmode
+cache window, and is otherwise acted on like any other.
 
 ---
 
@@ -1544,7 +1663,7 @@ small:
    The one exception is a **newly aired episode** of a show you already stream:
    with **Settings → Run options → Re-check newly aired episodes** on, that show
    is looked up at most daily until Watchmode lists the episode — a few credits
-   per episode, and only for the first week after it airs.
+   per episode, and only within the cache window after it airs.
 
 A LIVE sweep also **doesn't re-sync afterwards** — the snapshot is updated in
 place as changes are applied. The run log reports how many episode fetches were
@@ -1620,8 +1739,10 @@ title is missing from the CSV. You can check status and force a refresh under
 (`{ "force": true }` to bypass the window and ETag). `TITLE_MAP_SCHEDULER=off`
 disables the timer on an instance.
 
-To force a full re-pull of availability — e.g. after changing your selected
-countries or services — clear `watchmodeChangesCursor` and `providerSyncedAt`.
+Changing your countries, services or source types needs nothing cleared: the next
+sync notices, and looks up again each title whose cached answer was for the old
+selection. That is one lookup per title, so on a free Watchmode key a big library
+will feel it.
 
 </details>
 
@@ -1678,6 +1799,8 @@ two inbound paths that do not carry a session, and each has its own key.
 | **Streaming-link feed** — the query and its shape, the URLs the UI hands out, the route | `src/lib/{feed,feedUrl}.ts`, `src/app/api/feed/[kind]/route.ts` |
 | Shared-secret minting + constant-time comparison (webhook and feed) | `src/lib/sharedSecret.ts` |
 | Background run lock + live progress | `src/lib/jobs.ts` |
+| Change limit, grace period and log retention rules (pure) | `src/lib/sweepLimits.ts` |
+| Notifications | `src/lib/notify.ts` |
 | Whether setup is complete, per media type | `src/lib/setupState.ts` |
 | SSRF-guarded fetch | `src/lib/safeFetch.ts` |
 | Credential encryption at rest | `src/lib/secrets.ts` |

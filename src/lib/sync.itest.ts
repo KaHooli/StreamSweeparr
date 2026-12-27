@@ -15,6 +15,8 @@ let sonarrEpisodes: Record<number, unknown[]> = {};
 /** tmdbId -> availability, or the string "404" / "error" to fail the lookup. */
 let tmdbAvailability: Record<number, unknown> = {};
 let tmdbCalls: number[] = [];
+/** Set to make reading an instance's tags fail. */
+let tagsFail = false;
 /** How often the whole Radarr library was listed — a scoped sync must not. */
 let radarrListCalls = 0;
 /** tmdbId -> the Watchmode id a search resolves to (absent = unmapped title). */
@@ -47,6 +49,7 @@ vi.mock("./arr", async (importOriginal) => {
         return byId(radarrMovies, id, actual.ArrError);
       }
       async getTags() {
+        if (tagsFail) throw new Error("tags unavailable");
         return [{ id: 1, label: "ss-skip" }];
       }
     },
@@ -222,6 +225,7 @@ beforeEach(async () => {
   tmdbAvailability = {};
   tmdbCalls = [];
   radarrListCalls = 0;
+  tagsFail = false;
   watchmodeIds = {};
   watchmodeSources = {};
   watchmodeEpisodes = {};
@@ -1001,11 +1005,196 @@ describe("syncSonarr — newly aired episodes Watchmode has not listed yet", () 
     expect(watchmodeEpisodeCalls).toEqual([3001, 3001]);
   });
 
+  it("assumes the rest of a season, unaired episodes included, once its settled episodes are all on streaming", async () => {
+    await setup();
+    // E5 aired yesterday (Watchmode lists it with no matching source), E6 airs
+    // in six days and E7 has no date yet. E1–E4 are older than the 7-day
+    // window and all confirmed.
+    sonarrEpisodes = {
+      1: [1, 2, 3, 4, 5].map((n) => arrEpisode(n)).concat(arrEpisode(6, -6), {
+        ...arrEpisode(7),
+        airDateUtc: undefined as unknown as string,
+      }),
+    };
+    const result = await runSync();
+
+    const eps = await prisma.episode.findMany({
+      where: { episodeNumber: { gte: 5 } },
+      orderBy: { episodeNumber: "asc" },
+    });
+    expect(eps.map((e) => [e.episodeNumber, e.onStreaming, e.streamingInferred])).toEqual([
+      [5, true, true],
+      [6, true, true],
+      [7, true, true],
+    ]);
+    expect(eps[1].streamingInfo).toEqual([expect.objectContaining({ sourceId: WM_NETFLIX })]);
+    expect(result.tvAssumedEpisodes).toBe(3);
+  });
+
+  it("assumes nothing for the season when a settled episode is not on the user's services", async () => {
+    await setup();
+    sonarrEpisodes = { 1: [1, 2, 3, 4, 5].map((n) => arrEpisode(n)).concat(arrEpisode(6, -6)) };
+    watchmodeEpisodes = {
+      3001: [wmEpisode(1), wmEpisode(2, []), wmEpisode(3), wmEpisode(4), wmEpisode(5, [])],
+    };
+    await runSync();
+
+    const eps = await prisma.episode.findMany({
+      where: { episodeNumber: { gte: 5 } },
+      orderBy: { episodeNumber: "asc" },
+    });
+    // E5 still qualifies on its own through E4; the unaired E6 does not.
+    expect(eps.map((e) => [e.episodeNumber, e.streamingInferred])).toEqual([
+      [5, true],
+      [6, false],
+    ]);
+  });
+
+  it("measures 'newly aired' by the Watchmode cache window", async () => {
+    await setup({ watchmodeCacheDays: 14 });
+    // E5 aired ten days ago: past a 7-day window, inside a 14-day one.
+    sonarrEpisodes = { 1: [1, 2, 3, 4].map((n) => arrEpisode(n, 40 - n * 7)).concat(arrEpisode(5, 10)) };
+    await runSync();
+
+    expect((await episode5()).streamingInferred).toBe(true);
+  });
+
   it("serves the series from cache as before when re-checking is off", async () => {
     await setup({ recheckNewEpisodes: false });
     await runSync();
     await lastLookedUp(DAY + 60_000);
     await runSync();
     expect(watchmodeEpisodeCalls).toEqual([3001]);
+  });
+});
+
+describe("runSync — a library it could not read", () => {
+  it("fails the connection when tags cannot be read, leaving ss-skip titles as they were", async () => {
+    await radarrSettings();
+    const conn = await makeConnection();
+    await makeMediaItem(conn.id, { arrId: 1, skipped: true });
+    radarrMovies = [movie(1, { tags: [1] })];
+    tmdbAvailability = { 1001: onNetflix };
+    tagsFail = true;
+
+    const result = await runSync();
+    expect(result.failedConnections).toEqual([
+      { id: conn.id, name: conn.name, error: expect.stringContaining("tags unavailable") },
+    ]);
+    // Read as untagged, it would have been looked up and handed to the sweep.
+    expect(tmdbCalls).toEqual([]);
+    expect((await prisma.mediaItem.findFirstOrThrow()).skipped).toBe(true);
+  });
+});
+
+describe("runSync — changing the streaming services", () => {
+  const row = () => prisma.mediaItem.findFirstOrThrow();
+
+  it("asks again at once, and does not call the user's own change a licensing gap", async () => {
+    await radarrSettings();
+    await makeConnection();
+    radarrMovies = [movie(1)];
+    tmdbAvailability = { 1001: onNetflix };
+    await runSync();
+    expect(tmdbCalls).toHaveLength(1);
+
+    await makeSettings({ tmdbProviderIds: [999] });
+    await runSync();
+    expect(tmdbCalls).toHaveLength(2);
+    expect(await row()).toMatchObject({ onStreaming: false, lastAnswer: false, answerChangedAt: null });
+
+    await runSync();
+    expect(tmdbCalls).toHaveLength(2);
+  });
+
+  it("costs nothing when the selection is only reordered", async () => {
+    await radarrSettings();
+    await makeSettings({ tmdbProviderIds: [NETFLIX, 9] });
+    await makeConnection();
+    radarrMovies = [movie(1)];
+    await runSync();
+    await makeSettings({ tmdbProviderIds: [9, NETFLIX] });
+    await runSync();
+    expect(tmdbCalls).toHaveLength(1);
+  });
+
+  it("trusts a row from before the settings were recorded until it expires", async () => {
+    await radarrSettings();
+    const conn = await makeConnection();
+    await makeMediaItem(conn.id, { arrId: 1, tmdbId: 1001, providerSyncedAt: new Date() });
+    radarrMovies = [movie(1)];
+    await runSync();
+    expect(tmdbCalls).toEqual([]);
+  });
+
+  it("applies to TV, whose cache is the long one", async () => {
+    await watchmodeMovieSettings();
+    await makeConnection({ type: "SONARR" });
+    sonarrSeries = [{ id: 1, title: "Show", monitored: true, tmdbId: 5, tags: [], images: [] }];
+    sonarrEpisodes = {
+      1: [{ id: 11, seriesId: 1, seasonNumber: 1, episodeNumber: 1, monitored: true, hasFile: true, airDateUtc: "2020-01-01T00:00:00Z" }],
+    };
+    watchmodeIds = { 5: 50 };
+    watchmodeEpisodes = { 50: [{ season_number: 1, episode_number: 1, sources: wmOnNetflix }] };
+    await runSync();
+    await runSync();
+    expect(watchmodeEpisodeCalls).toHaveLength(1);
+
+    await makeSettings({ serviceIds: [999] });
+    await runSync();
+    expect(watchmodeEpisodeCalls).toHaveLength(2);
+    expect((await prisma.episode.findFirstOrThrow()).onStreaming).toBe(false);
+  });
+});
+
+describe("runSync — when an answer last changed", () => {
+  /** Expire the cache so the next sync asks again. */
+  const expire = () => prisma.mediaItem.updateMany({ data: { providerSyncedAt: new Date(0) } });
+
+  it("records a flip, and carries it through an outage", async () => {
+    await radarrSettings();
+    await makeConnection();
+    radarrMovies = [movie(1)];
+    tmdbAvailability = { 1001: onNetflix };
+    await runSync();
+    const row = () => prisma.mediaItem.findFirstOrThrow();
+    expect(await row()).toMatchObject({ lastAnswer: true, answerChangedAt: null });
+
+    tmdbAvailability = {};
+    await expire();
+    await runSync();
+    const flipped = (await row()).answerChangedAt;
+    expect(flipped).not.toBeNull();
+
+    tmdbAvailability = { 1001: "error" };
+    await expire();
+    await runSync();
+    tmdbAvailability = {};
+    await runSync();
+    expect(await row()).toMatchObject({ lastAnswer: false, answerChangedAt: flipped });
+  });
+
+  it("survives the episode rows being replaced", async () => {
+    await watchmodeMovieSettings();
+    await makeConnection({ type: "SONARR" });
+    sonarrSeries = [{ id: 1, title: "Show", monitored: true, tmdbId: 5, tags: [], images: [] }];
+    sonarrEpisodes = {
+      1: [{ id: 11, seriesId: 1, seasonNumber: 1, episodeNumber: 1, monitored: true, hasFile: true, airDateUtc: "2020-01-01T00:00:00Z" }],
+    };
+    watchmodeIds = { 5: 50 };
+    const episodes = (sources: unknown[]) => [{ season_number: 1, episode_number: 1, sources }];
+    watchmodeEpisodes = { 50: episodes(wmOnNetflix) };
+    await runSync();
+    watchmodeEpisodes = { 50: episodes([]) };
+    await expire();
+    await runSync();
+    const ep = () => prisma.episode.findFirstOrThrow();
+    const flipped = (await ep()).answerChangedAt;
+    expect(flipped).not.toBeNull();
+    // Once from cache, once looked up afresh.
+    await runSync();
+    await expire();
+    await runSync();
+    expect((await ep()).answerChangedAt).toEqual(flipped);
   });
 });

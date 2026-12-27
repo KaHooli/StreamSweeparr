@@ -1,10 +1,13 @@
 import { describe, it, expect } from "vitest";
 import {
+  describeReason,
   planItem,
+  filesStillWanted,
   planQueueRemovals,
   planSeasons,
   planSeriesMonitored,
   planEpisodeSearch,
+  serviceNames,
   type ItemPlan,
   type QueueCandidate,
   type SeasonEpisode,
@@ -710,5 +713,55 @@ describe("planEpisodeSearch — grouping into season searches", () => {
       { arrId: 10, seasonNumber: 1, episodes: 2 },
       { arrId: 20, seasonNumber: 2, episodes: 2 },
     ]);
+  });
+});
+
+describe("naming the matched services in the run log", () => {
+  const on = (...names: string[]) => names.map((name) => ({ name, type: "sub", region: "AU" }));
+
+  it("lists each service once, in a stable order", () => {
+    expect(serviceNames([on("Netflix", "HBO Max"), on("HBO Max"), on("Disney+", "Netflix")])).toEqual([
+      "Disney+",
+      "HBO Max",
+      "Netflix",
+    ]);
+  });
+
+  it("ignores missing or malformed blobs", () => {
+    expect(serviceNames([null, undefined, "x", {}, [null, {}, { name: 5 }, { name: "" }]])).toEqual([]);
+  });
+
+  it("adds services to an on-streaming reason only", () => {
+    expect(describeReason("on streaming", [on("HBO Max")])).toBe("on streaming; HBO Max");
+    expect(describeReason("on streaming", [null])).toBe("on streaming");
+    expect(describeReason("unmonitored", [on("HBO Max")])).toBe("unmonitored");
+  });
+});
+
+describe("planItem — settling", () => {
+  it("does nothing at all while a changed answer is waited out", () => {
+    const settings = { deleteFiles: true, purgeUnmonitoredFiles: true, cancelQueuedDownloads: true };
+    for (const monitored of [true, false]) {
+      for (const onStreaming of [true, false]) {
+        expect(
+          planItem(
+            { monitored, onStreaming, streamingUnknown: false, hasFile: true, inQueue: true, settling: true },
+            settings
+          )
+        ).toEqual({ monitor: "none", deleteFile: null, cancelDownload: null });
+      }
+    }
+  });
+});
+
+describe("filesStillWanted", () => {
+  it("names a file as soon as one of its episodes is kept", () => {
+    const wanted = filesStillWanted([
+      { episodeFileId: 1, keep: false },
+      { episodeFileId: 1, keep: true },
+      { episodeFileId: 2, keep: false },
+      { episodeFileId: null, keep: true },
+    ]);
+    expect([...wanted]).toEqual([1]);
   });
 });
