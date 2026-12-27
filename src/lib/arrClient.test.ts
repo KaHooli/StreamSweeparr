@@ -359,3 +359,27 @@ describe("posterFromImages", () => {
     expect(posterFromImages(undefined)).toBeNull();
   });
 });
+
+describe("setSkipTag", () => {
+  const cases = [
+    { app: "Sonarr", client: new SonarrClient("http://a", "k"), path: "/api/v3/series/editor", ids: "seriesIds" },
+    { app: "Radarr", client: new RadarrClient("http://a", "k"), path: "/api/v3/movie/editor", ids: "movieIds" },
+  ];
+
+  it.each(cases)("$app: adds the existing tag without replacing the others", async ({ client, path, ids }) => {
+    respond = (url) => json(url.endsWith("/tag") ? [{ id: 4, label: "SS-Skip" }] : []);
+    await client.setSkipTag(12, true);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].url).toBe(`http://a${path}`);
+    expect(calls[1].init.method).toBe("PUT");
+    // `applyTags` is load-bearing: left out, the editor replaces every tag.
+    expect(JSON.parse(String(calls[1].init.body))).toEqual({ [ids]: [12], tags: [4], applyTags: "add" });
+  });
+
+  it.each(cases)("$app: creates the tag on an instance without it", async ({ client }) => {
+    respond = (_url, init) => json(init.method === "POST" ? { id: 9, label: "ss-skip" } : []);
+    await client.setSkipTag(12, false);
+    expect(JSON.parse(String(calls[1].init.body))).toEqual({ label: "ss-skip" });
+    expect(JSON.parse(String(calls[2].init.body))).toMatchObject({ tags: [9], applyTags: "remove" });
+  });
+});

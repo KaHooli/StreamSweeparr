@@ -14,12 +14,17 @@
 import { prisma } from "./db";
 import type { RunKind } from "@/generated/prisma/client";
 import { logger } from "./logger";
+import { notifyRunFinished, type FinishedRun } from "./notify";
+import { retentionCutoff } from "./sweepLimits";
 
 const log = logger("run");
 
 // A run whose heartbeat is older than this is considered dead and no longer
 // holds the lock.
 export const STALE_MS = 5 * 60 * 1000;
+
+/** How many recent runs the Runs page lists. */
+export const RUNS_LISTED = 20;
 
 /**
  * Advisory-lock key guarding lock *acquisition* (not the run itself).
@@ -74,6 +79,18 @@ export class RunAbortedError extends Error {
 }
 
 /**
+ * Thrown by a sweep that stopped before changing anything because it would have
+ * exceeded `Settings.sweepChangeLimit`. The run ends FAILED with `held` set, so
+ * the Runs page can offer to apply it anyway.
+ */
+export class RunHeldError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RunHeldError";
+  }
+}
+
+/**
  * Called between units of work; throws {@link RunAbortedError} if the run has
  * been told to stop. Handed to sync and sweep so neither has to know how the
  * request is stored.
@@ -101,6 +118,22 @@ export interface RunCounts {
   removedMovies: number;
   searchedItems: number;
   cancelledDownloads: number;
+  reclaimedBytes: number;
+}
+
+/** A fresh set of counters. */
+export function emptyCounts(): RunCounts {
+  return {
+    unmonitoredMovies: 0,
+    remonitoredMovies: 0,
+    unmonitoredEps: 0,
+    remonitoredEps: 0,
+    deletedFiles: 0,
+    removedMovies: 0,
+    searchedItems: 0,
+    cancelledDownloads: 0,
+    reclaimedBytes: 0,
+  };
 }
 
 export class RunLockError extends Error {
@@ -118,16 +151,7 @@ export class RunContext {
   private head: LogLine[] = [];
   private tail: LogLine[] = [];
   private dropped = 0;
-  counts: RunCounts = {
-    unmonitoredMovies: 0,
-    remonitoredMovies: 0,
-    unmonitoredEps: 0,
-    remonitoredEps: 0,
-    deletedFiles: 0,
-    removedMovies: 0,
-    searchedItems: 0,
-    cancelledDownloads: 0,
-  };
+  counts: RunCounts = emptyCounts();
   private lastFlush = 0;
   // Serialises writes: `push` fires flushes without awaiting them, and two
   // in-flight updates to the same row can otherwise land out of order.
@@ -235,7 +259,11 @@ export class RunContext {
    * roughly one run in twenty, and in production it would quietly under-report
    * what a sweep actually did.
    */
-  finish(final: { status: "SUCCESS" | "FAILED" | "ABORTED"; error?: string }): Promise<void> {
+  finish(final: {
+    status: "SUCCESS" | "FAILED" | "ABORTED";
+    error?: string;
+    held?: boolean;
+  }): Promise<void> {
     // Synchronous, so a `push` racing with finalisation cannot slip a write in
     // behind us.
     this.finished = true;
@@ -325,6 +353,11 @@ export async function startRun(
 
   // Detached execution — do not await.
   void (async () => {
+    let ended: Pick<FinishedRun, "status" | "error" | "held"> = {
+      status: "SUCCESS",
+      error: null,
+      held: false,
+    };
     try {
       await body(ctx);
       // Stop the heartbeat before finalising: it flushes, and nothing should be
@@ -339,21 +372,66 @@ export async function startRun(
       // managed to apply — hence the log line saying where it stopped.
       const aborted = e instanceof RunAbortedError;
       const status = aborted ? ("ABORTED" as const) : ("FAILED" as const);
+      const isHeld = e instanceof RunHeldError;
       const error = aborted
         ? "Stopped from the Runs page. Anything already applied to Sonarr/Radarr stands; " +
           "the log shows how far the run got."
         : (e as Error).message;
-      ctx.push("warn", aborted ? `Run aborted: ${error}` : `Run failed: ${error}`);
-      await ctx.finish({ status, error }).catch((err) => {
+      ended = { status, error, held: isHeld };
+      ctx.push(
+        "warn",
+        aborted ? `Run aborted: ${error}` : isHeld ? `Run held: ${error}` : `Run failed: ${error}`
+      );
+      await ctx.finish({ status, error, held: isHeld }).catch((err) => {
         log.error(`could not record the end of run #${run.id}: ${(err as Error).message}`);
       });
       if (aborted) log.info(`run #${run.id} stopped at an administrator's request.`);
     } finally {
       clearInterval(heartbeat);
     }
+    // After the terminal write, so neither a slow notification service nor the
+    // clean-up can hold the run lock. Neither of them throws.
+    await notifyRunFinished({ id: run.id, kind, dryRun, ...ended, ...ctx.counts });
+    await pruneRunLogs();
   })();
 
   return run.id;
+}
+
+/**
+ * Delete finished runs past `Settings.runLogRetentionDays`.
+ *
+ * The newest `RUNS_LISTED` survive whatever their age: they are what the Runs
+ * page shows, and an install that sweeps monthly should not find it empty. Runs
+ * once per finished run, and never throws — a run must not be reported as broken
+ * because tidying up after it failed.
+ */
+export async function pruneRunLogs(now: Date = new Date()): Promise<number> {
+  try {
+    const settings = await prisma.settings.findUnique({
+      where: { id: 1 },
+      select: { runLogRetentionDays: true },
+    });
+    const cutoff = retentionCutoff(settings?.runLogRetentionDays ?? 0, now);
+    if (!cutoff) return 0;
+    const keep = await prisma.runLog.findMany({
+      orderBy: { startedAt: "desc" },
+      take: RUNS_LISTED,
+      select: { id: true },
+    });
+    const { count } = await prisma.runLog.deleteMany({
+      where: {
+        startedAt: { lt: cutoff },
+        status: { not: "RUNNING" },
+        id: { notIn: keep.map((r) => r.id) },
+      },
+    });
+    if (count) log.info(`deleted ${count} run log(s) past the retention window.`);
+    return count;
+  } catch (e) {
+    log.warn(`could not prune old run logs: ${(e as Error).message}`);
+    return 0;
+  }
 }
 
 /** What asking a run to stop actually did. */

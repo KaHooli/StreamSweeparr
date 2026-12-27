@@ -158,6 +158,9 @@ export const SETTINGS_SECRET_FIELDS = [
   // only thing guarding a route that starts sweeps, so it belongs here with the
   // rest of the credentials rather than sitting in the clear.
   "webhookToken",
+  // Anyone holding a Discord webhook URL can post to that channel, so the whole
+  // URL is the credential.
+  "notifyUrl",
 ] as const;
 
 export type SettingsSecretField = (typeof SETTINGS_SECRET_FIELDS)[number];

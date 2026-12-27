@@ -220,6 +220,16 @@ export function InfoCard() {
               value={yesNo(cfg.assumeNewEpisodesStream)}
             />
             <Row label="Search at end" value={yesNo(cfg.searchAtEnd)} />
+            <Row label="Change limit" value={cfg.sweepChangeLimit || "none"} />
+            <Row
+              label="Grace period"
+              value={cfg.streamingGraceDays ? `${cfg.streamingGraceDays} day(s)` : "none"}
+            />
+            <Row
+              label="Keep run logs"
+              value={cfg.runLogRetentionDays ? `${cfg.runLogRetentionDays} day(s)` : "forever"}
+            />
+            <Row label="Notifications" value={cfg.notifications ?? "off"} />
             <Row label="Remove missing TMDB movies" value={yesNo(cfg.removeMissingTmdbMovies)} />
             <Row
               label="Watchmode"

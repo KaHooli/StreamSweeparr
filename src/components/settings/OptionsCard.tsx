@@ -2,6 +2,7 @@
 
 import { sendJson } from "@/lib/fetcher";
 import type { CardProps, SettingsDto } from "./types";
+import { Choice } from "./Choice";
 import { Toggle } from "./Toggle";
 
 export function OptionsCard({ settings, onChange }: CardProps) {
@@ -72,6 +73,33 @@ export function OptionsCard({ settings, onChange }: CardProps) {
         desc="After sweeping, trigger a search for every monitored movie/episode that is missing its file. Episodes are grouped into season searches where a season is fully monitored, to keep the load off your indexers."
         checked={settings.searchAtEnd}
         onChange={(v) => set({ searchAtEnd: v })}
+      />
+      <Choice
+        id="sweep-change-limit"
+        title="Change limit"
+        desc="Stop a LIVE sweep before it changes anything if it would delete, remove, cancel or re-monitor more than this many items in total. You can review it and apply it from the Runs page. Protects against a wrong setting or bad provider data."
+        value={settings.sweepChangeLimit}
+        choices={settings.sweepChangeLimitChoices}
+        label={(n) => (n ? `${n} changes` : "No limit")}
+        onChange={(v) => set({ sweepChangeLimit: v })}
+      />
+      <Choice
+        id="streaming-grace-days"
+        title="Grace period"
+        desc="When a title joins or leaves your streaming services, wait this long before acting on it, so a short licensing gap doesn't delete and re-download it. Newly added titles are still swept straight away."
+        value={settings.streamingGraceDays}
+        choices={settings.streamingGraceDayChoices}
+        label={(n) => (n ? `${n} day${n === 1 ? "" : "s"}` : "Act immediately")}
+        onChange={(v) => set({ streamingGraceDays: v })}
+      />
+      <Choice
+        id="run-log-retention"
+        title="Keep run logs for"
+        desc="Older runs are deleted after each sync or sweep. The runs listed on the Runs page are always kept."
+        value={settings.runLogRetentionDays}
+        choices={settings.runLogRetentionDayChoices}
+        label={(n) => (n ? `${n} days` : "Forever")}
+        onChange={(v) => set({ runLogRetentionDays: v })}
       />
     </div>
   );

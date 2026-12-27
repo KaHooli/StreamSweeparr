@@ -131,6 +131,26 @@ model Settings {
   // re-monitored and searched for.
   assumeNewEpisodesStream Boolean @default(true)
 
+  // Most destructive or re-downloading changes a LIVE sweep may make before it
+  // stops and asks: file deletions, movie removals, cancelled downloads and
+  // re-monitors together. 0 = no limit, the default, because a first LIVE sweep
+  // of an existing library is legitimately large. See lib/sweepLimits.ts.
+  sweepChangeLimit        Int     @default(0)
+  // Days a *changed* availability answer must stand before a sweep acts on it,
+  // so a licensing gap of a day or two does not delete and re-download a title.
+  // 0 = act at once.
+  streamingGraceDays      Int     @default(0)
+  // Finished runs older than this are deleted, always keeping the ones the Runs
+  // page lists. 0 = keep everything.
+  runLogRetentionDays     Int     @default(90)
+
+  // Outbound notifications. The URL is encrypted at rest and never returned to
+  // the browser: a Discord webhook URL *is* the credential for that channel.
+  notifyKind              String  @default("discord") // "discord" | "ntfy" | "webhook"
+  notifyUrl               String?
+  notifyOnFailure         Boolean @default(true)
+  notifyOnDelete          Boolean @default(true)
+
   // --- Scheduled sweeps ---
   // Run a sweep automatically every `sweepIntervalHours` hours. Scheduled runs
   // honour applyChanges exactly like a manual sweep, so leaving LIVE mode off
@@ -354,6 +374,9 @@ model MediaItem {
   // their own). Captured during sync so a sweep can delete files in bulk
   // instead of re-fetching each movie just to learn its file id.
   movieFileId    Int?
+  // Bytes Radarr reports for the movie's file. A double rather than a BigInt:
+  // exact far past any real file, and it survives JSON.stringify.
+  sizeOnDisk     Float?
 
   // Aggregated streaming state.
   onStreaming    Boolean   @default(false)
@@ -379,6 +402,17 @@ model MediaItem {
   streamingEpisodes  Int   @default(0)
 
   lastSyncedAt   DateTime  @default(now())
+  // Movies only: the last definite provider answer, and when it last flipped.
+  // `onStreaming` cannot serve, because an unknown pass writes false over it.
+  // `answerChangedAt` is null when there is nothing to wait out: a first answer,
+  // or a flip the user caused by changing their services.
+  lastAnswer       Boolean?
+  answerChangedAt  DateTime?
+  // Fingerprint of the provider, regions, services and types the stored answer
+  // was matched against. A row whose key differs from the current one is not
+  // fresh whatever its age: it answers a question no longer being asked. Null
+  // on rows older than the column, which are trusted until they expire.
+  availabilityKey  String?
   // Last time this item's streaming availability was pulled from the provider
   // (Watchmode for TV). Used to skip the provider call when data is fresh and
   // the changes-feed says the title hasn't changed. Null = never pulled.
@@ -419,6 +453,10 @@ model Episode {
   episodeFileId Int?
   onStreaming   Boolean  @default(false)
   streamingUnknown Boolean @default(false)
+  // The last thing the provider actually said, kept through unknown and assumed
+  // passes, and when that answer last flipped. See `MediaItem.lastAnswer`.
+  lastAnswer       Boolean?
+  answerChangedAt  DateTime?
   // `onStreaming` here is an assumption, not a provider answer: the episode is
   // newly aired (or not yet aired) and borrowed the services of a confirmed
   // episode while Watchmode catches up (Settings.assumeNewEpisodesStream). The
@@ -480,6 +518,8 @@ model RunLog {
   remonitoredEps     Int       @default(0)
   deletedFiles       Int       @default(0)
   removedMovies      Int       @default(0)
+  // Size of the files deleted (or, in a dry-run, that would be), in bytes.
+  reclaimedBytes     Float     @default(0)
   searchedItems      Int       @default(0)
   // Downloads cancelled, counted per download rather than per queue row: one
   // grab covering six episodes is one cancellation to the person reading this.
@@ -488,6 +528,10 @@ model RunLog {
   // Human-readable step log.
   log                Json?
   error              String?
+  // Stopped by `Settings.sweepChangeLimit` before changing anything. The status
+  // is FAILED, since the sweep did not do its job; this is what lets the Runs
+  // page offer to apply it anyway instead of reporting a fault.
+  held               Boolean   @default(false)
 
   @@index([status, heartbeatAt])
 }

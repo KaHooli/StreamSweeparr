@@ -6,7 +6,7 @@ import {
   RunAbortedError,
   RunLockError,
   RunContext,
-  MAX_LOG_LINES,
+  MAX_LOG_LINES, pruneRunLogs, RUNS_LISTED
 } from "@/lib/jobs";
 import { resetDatabase, waitFor } from "@/test/dbHelpers";
 
@@ -426,5 +426,28 @@ describe("aborting a run", () => {
     const after = await prisma.runLog.findUniqueOrThrow({ where: { id: done.id } });
     expect(after.status).toBe("SUCCESS");
     expect(after.abortRequestedAt).toBeNull();
+  });
+});
+
+describe("pruneRunLogs", () => {
+  const old = new Date(Date.now() - 100 * 24 * 60 * 60 * 1000);
+  const makeRuns = (n: number, startedAt: Date, status: "SUCCESS" | "RUNNING" = "SUCCESS") =>
+    prisma.runLog.createMany({ data: Array.from({ length: n }, () => ({ startedAt, status })) });
+
+  it("deletes old finished runs but never the ones the Runs page lists", async () => {
+    await prisma.settings.create({ data: { id: 1, runLogRetentionDays: 90 } });
+    await makeRuns(RUNS_LISTED + 5, old);
+    expect(await pruneRunLogs()).toBe(5);
+    expect(await prisma.runLog.count()).toBe(RUNS_LISTED);
+  });
+
+  it("keeps runs inside the window, a live run, and everything when set to forever", async () => {
+    await prisma.settings.create({ data: { id: 1, runLogRetentionDays: 90 } });
+    await makeRuns(RUNS_LISTED + 5, new Date());
+    await makeRuns(1, old, "RUNNING");
+    expect(await pruneRunLogs()).toBe(0);
+    await makeRuns(3, old);
+    await prisma.settings.update({ where: { id: 1 }, data: { runLogRetentionDays: 0 } });
+    expect(await pruneRunLogs()).toBe(0);
   });
 });

@@ -85,6 +85,11 @@ export interface ConfigInfo {
   recheckNewEpisodes: boolean;
   assumeNewEpisodesStream: boolean;
   searchAtEnd: boolean;
+  sweepChangeLimit: number;
+  streamingGraceDays: number;
+  runLogRetentionDays: number;
+  /** The service notifications go to, or null when none is set up. */
+  notifications: string | null;
   removeMissingTmdbMovies: boolean;
   watchmodeApiKeySet: boolean;
   /** How many Watchmode keys are in the failover ring (0 when none are set). */
@@ -341,6 +346,10 @@ export function buildDiagnosticsText(info: SystemInfo): string {
     row("Re-check newly aired episodes", yesNo(cfg.recheckNewEpisodes));
     row("Assume newly aired episodes stream", yesNo(cfg.assumeNewEpisodesStream));
     row("Search at end", yesNo(cfg.searchAtEnd));
+    row("Change limit", cfg.sweepChangeLimit || "none");
+    row("Grace period", cfg.streamingGraceDays ? `${cfg.streamingGraceDays} day(s)` : "none");
+    row("Keep run logs", cfg.runLogRetentionDays ? `${cfg.runLogRetentionDays} day(s)` : "forever");
+    row("Notifications", cfg.notifications ?? "off");
     row("Remove missing TMDB movies", yesNo(cfg.removeMissingTmdbMovies));
     row(
       "Watchmode",

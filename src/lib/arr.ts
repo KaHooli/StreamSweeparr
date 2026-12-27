@@ -91,6 +91,22 @@ export function hasSkipTag(
   return titleTags.some((id) => skipIds.has(id));
 }
 
+/**
+ * The ids of the skip tag on an instance, creating it if it has none.
+ *
+ * Sonarr and Radarr take tag *ids* on a title and share this endpoint, so the
+ * label has to exist before it can be applied.
+ */
+async function ensureSkipTagIds(baseUrl: string, apiKey: string): Promise<number[]> {
+  const existing = resolveSkipTagIds(await arrFetch<ArrTag[]>(baseUrl, apiKey, "/api/v3/tag"));
+  if (existing.size) return [...existing];
+  const made = await arrFetch<ArrTag>(baseUrl, apiKey, "/api/v3/tag", {
+    method: "POST",
+    body: JSON.stringify({ label: SKIP_TAG_LABEL }),
+  });
+  return [made.id];
+}
+
 /* -------------------------- Download queue ------------------------------ */
 
 /**
@@ -328,6 +344,27 @@ export class SonarrClient {
     });
   }
 
+  /**
+   * Add or remove the skip tag on one series. `applyTags` is what keeps the
+   * user's other tags: the editor's default is to replace the whole list.
+   */
+  async setSkipTag(seriesId: number, skip: boolean) {
+    const tags = await ensureSkipTagIds(this.baseUrl, this.apiKey);
+    await arrFetch<unknown>(this.baseUrl, this.apiKey, "/api/v3/series/editor", {
+      method: "PUT",
+      body: JSON.stringify({ seriesIds: [seriesId], tags, applyTags: skip ? "add" : "remove" }),
+    });
+  }
+
+  /** Every file of one series, with its size: what a deletion would free. */
+  getEpisodeFiles(seriesId: number) {
+    return arrFetch<{ id: number; size?: number }[]>(
+      this.baseUrl,
+      this.apiKey,
+      `/api/v3/episodefile?seriesId=${seriesId}`
+    );
+  }
+
   /** Delete a single episode file. */
   deleteEpisodeFile(episodeFileId: number) {
     return arrFetch<void>(this.baseUrl, this.apiKey, `/api/v3/episodefile/${episodeFileId}`, {
@@ -425,7 +462,7 @@ export interface RadarrMovie {
   hasFile: boolean;
   tmdbId?: number;
   imdbId?: string;
-  movieFile?: { id: number };
+  movieFile?: { id: number; size?: number };
   images?: { coverType: string; remoteUrl?: string; url?: string }[];
 }
 
@@ -460,6 +497,15 @@ export class RadarrClient {
     return arrFetch<void>(this.baseUrl, this.apiKey, "/api/v3/movie/editor", {
       method: "PUT",
       body: JSON.stringify({ movieIds, monitored }),
+    });
+  }
+
+  /** Add or remove the skip tag on one movie. See `SonarrClient.setSkipTag`. */
+  async setSkipTag(movieId: number, skip: boolean) {
+    const tags = await ensureSkipTagIds(this.baseUrl, this.apiKey);
+    await arrFetch<unknown>(this.baseUrl, this.apiKey, "/api/v3/movie/editor", {
+      method: "PUT",
+      body: JSON.stringify({ movieIds: [movieId], tags, applyTags: skip ? "add" : "remove" }),
     });
   }
 

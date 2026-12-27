@@ -3,6 +3,7 @@ import { getSettings } from "@/lib/db";
 import { getDashboardData } from "@/lib/dashboard";
 import { setupStatus } from "@/lib/setupState";
 import { DashboardBrowser } from "@/components/DashboardBrowser";
+import { SkippedTitles } from "@/components/SkippedTitles";
 import { RunControls } from "@/components/RunControls";
 
 export const dynamic = "force-dynamic";
@@ -93,6 +94,7 @@ export default async function DashboardPage() {
       </div>
 
       <DashboardBrowser tvShows={data.tvShows} movies={data.movies} />
+      <SkippedTitles titles={data.skipped} />
     </main>
   );
 }
